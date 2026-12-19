@@ -1,0 +1,24 @@
+{
+  "releases": [
+    {
+      "version": "2.0.0",
+      "date": "2026-12-19",
+      "title": "MUGEN 2.0",
+      "tagline": "A faster MUGEN with a voice, a full IDE, a media hub and a life in the background.",
+      "image": "/whats-new/v2-banner.png",
+      "changes": [
+        { "type": "new", "title": "Meg's new live voice", "detail": "Talk to Meg like a phone call: a living orb, any language detected automatically, replies that start in about a second, and you can talk over her to interrupt. Optional real human voices." },
+        { "type": "new", "title": "New IDE mode", "detail": "A full editor workspace next to the chat for browsing, editing and reviewing your project." },
+        { "type": "new", "title": "Music, movies, series & anime", "detail": "Search, stream and watch music, movies, TV series and anime right inside MUGEN." },
+        { "type": "new", "title": "Background running", "detail": "Close the window and MUGEN keeps working in the system tray. Reopen or exit from the tray icon." },
+        { "type": "improved", "title": "Builds projects faster and better", "detail": "Quicker, more reliable project builds from start to finish." },
+        { "type": "improved", "title": "To-do list updated", "detail": "The task list was fixed and refreshed so progress is always accurate." },
+        { "type": "fixed", "title": "IP limit fixed", "detail": "Free model usage no longer stops at the per-IP limit." },
+        { "type": "fixed", "title": "New thread opening old project code", "detail": "A new thread now starts clean instead of working on the previous project." },
+        { "type": "fixed", "title": "Stop / restart clearing history", "detail": "Stopping or restarting a run no longer wipes the conversation." },
+        { "type": "fixed", "title": "Tray icon", "detail": "The tray now shows the MUGEN logo." }
+      ],
+      "more": "And much more under the hood."
+    }
+  ]
+}

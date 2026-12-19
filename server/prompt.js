@@ -1,0 +1,314 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { approxTokens, truncate } from './util.js'
+import { modePrompt, resolveMode } from './modes.js'
+import { agentPrompt } from './agents.js'
+import { skillsPrompt } from './skills.js'
+
+const THINKING_TEXT = {
+  off: 'Reasoning: minimal. Decide and act; do not narrate internal deliberation.',
+  low: 'Reasoning: light. Take the obvious path, check the result, move on.',
+  medium: 'Reasoning: balanced. Think one step ahead, verify assumptions with tools, and keep internal deliberation short.',
+  high: 'Reasoning: thorough. Weigh at least two approaches on non-trivial decisions, check edge cases, and verify with the code or a command before committing.',
+  max: 'Reasoning: deep. Map options, failure modes and blast radius before acting. Choose deliberately, then execute without stalling. Surface any assumption that could change the outcome.',
+}
+
+const PROJECT_FILES = ['AGENTS.md', 'CLAUDE.md', 'MUGEN.md', '.mugen/instructions.md']
+
+function readProjectInstructions(workspace) {
+  const parts = []
+  let total = 0
+  for (const rel of PROJECT_FILES) {
+    try {
+      const full = path.join(workspace, rel)
+      if (!fs.existsSync(full) || !fs.statSync(full).isFile()) continue
+      const text = fs.readFileSync(full, 'utf8').trim()
+      if (!text) continue
+      const budget = 7000 - total
+      if (budget <= 200) break
+      const clipped = truncate(text, budget)
+      parts.push(`### ${rel}\n${clipped}`)
+      total += clipped.length
+    } catch {
+      // ignore unreadable instruction files
+    }
+  }
+  return parts
+}
+
+function workspaceOverview(workspace) {
+  try {
+    const entries = fs
+      .readdirSync(workspace, { withFileTypes: true })
+      .filter((e) => e.name !== 'node_modules' && e.name !== '.git')
+      .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))
+      .slice(0, 60)
+      .map((e) => (e.isDirectory() ? `${e.name}/` : e.name))
+    return entries.join(', ')
+  } catch {
+    return '(workspace not readable)'
+  }
+}
+
+// Pure small talk (greetings, thanks, acknowledgements, simple identity
+// questions). These turns must never inherit the autonomous project-work
+// posture, otherwise "hi" in a fresh thread starts editing the last workspace.
+const SMALL_TALK_PATTERNS = [
+  /^(?:hi|hey|hello|yo|sup|hiya|howdy|greetings|gm|gn)(?: [a-z]+){0,2}$/,
+  /^good (?:morning|afternoon|evening|night)(?: [a-z]+)?$/,
+  /^(?:hi|hey|hello) (?:how are you|how(?:'s| is) it going|what'?s up|there)(?: (?:today|mugen|friend|buddy))?$/,
+  /^how (?:are you|is it going|are things|'?s it going|do you do)(?: today| mugen)?$/,
+  /^what'?s up(?: mugen)?$/,
+  /^you good(?: today)?$/,
+  /^(?:thanks|thank you|thx|ty|cheers|appreciate it|much appreciated)(?: (?:a lot|so much|mugen))?$/,
+  /^(?:ok|okay|k|cool|nice|great|awesome|perfect|got it|sure|alright|all right|sounds good|no problem|np|fine|good|neat|sweet|ok thanks|okay thanks|thanks a lot|ok cool|cool thanks|nice thanks)$/,
+  /^(?:bye|goodbye|see you|see ya|cya|later|take care)(?: (?:mugen|soon|later))?$/,
+  /^(?:who are you|what are you|what can you do|what do you do|what is mugen|what'?s mugen|introduce yourself)$/,
+  // Common greetings, thanks and farewells in other languages.
+  /^(?:hola|buenas|buenos dias|buenas tardes|buenas noches)(?: mugen)?$/,
+  /^(?:que tal|como estas|como va)(?: mugen)?$/,
+  /^(?:gracias|muchas gracias|adios|hasta luego|chao)$/,
+  /^(?:bonjour|salut|bonsoir|coucou)(?: mugen)?$/,
+  /^(?:ca va|comment ca va|merci|merci beaucoup|au revoir|a bientot)$/,
+  /^(?:hallo|guten morgen|guten tag|guten abend|servus|moin)(?: mugen)?$/,
+  /^(?:danke|danke schon|vielen dank|tschuss|bis spater|wie geht'?s|wie geht es dir)$/,
+  /^(?:ola|oi|bom dia|boa tarde|boa noite)(?: mugen)?$/,
+  /^(?:obrigado|obrigada|tchau|ate logo|tudo bem)$/,
+  /^(?:ciao|buongiorno|buonasera|salve)(?: mugen)?$/,
+  /^(?:grazie|grazie mille|arrivederci|come stai)$/,
+  /^(?:привет|здравствуйте|здравствуй|доброе утро|добрый день|добрый вечер)$/,
+  /^(?:спасибо|пока|до свидания|как дела)$/,
+  /^(?:你好|您好|嗨|哈喽|早上好|晚上好)$/,
+  /^(?:谢谢|多谢|再见|拜拜|你好吗)$/,
+  /^(?:こんにちは|こんばんは|おはよう|おはようございます|やあ)$/,
+  /^(?:ありがとう|さようなら|またね|元気)$/,
+  /^(?:안녕|안녕하세요|안녕하십니까)$/,
+  /^(?:고마워|고마워요|감사합니다|잘 가|잘가)$/,
+  /^(?:مرحبا|السلام عليكم|اهلا)$/,
+  /^(?:شكرا|مع السلامة|كيف حالك)$/,
+  /^(?:नमस्ते|नमस्कार|धन्यवाद)$/,
+  /^(?:merhaba|selam|gunaydin|günaydın)(?: mugen)?$/,
+  /^(?:tesekkurler|teşekkürler|sagol|sağol|gorusuruz|görüşürüz)$/,
+  /^(?:hoi|goedemorgen|goedemiddag|goedenavond)(?: mugen)?$/,
+  /^(?:bedankt|dank je|doei|tot ziens)$/,
+  /^(?:czesc|cześć|dzien dobry|dzień dobry)(?: mugen)?$/,
+  /^(?:dziekuje|dziękuję|do widzenia)$/,
+  /^(?:hej|tja)(?: mugen)?$/,
+  /^(?:tack|hej da|vi ses)$/,
+]
+const SMALL_TALK_ALLOWED_WORDS = new Set([
+  'there', 'mugen', 'again', 'friend', 'buddy', 'today', 'doing', 'going',
+])
+
+/**
+ * True for short, self-contained social turns ("hi", "hey there", "thanks!",
+ * "how are you?", "who are you?"). Anything with code, paths, URLs or a real
+ * request stays a normal work turn.
+ */
+export function isConversationalTurn(text) {
+  const raw = String(text || '').trim()
+  if (!raw || raw.length > 80) return false
+  if (/```|https?:\/\/|[\\/][\w.-]|[A-Za-z]:\\/.test(raw)) return false
+  const norm = raw
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[^\p{L}\p{N}'\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!norm) return false
+  if (!SMALL_TALK_PATTERNS.some((re) => re.test(norm))) return false
+  // The generic "hi <word>" / "good morning <word>" shapes only allow a tiny
+  // set of address words so "hi fix the build" never matches.
+  const words = norm.split(' ')
+  if (/^(?:hi|hey|hello|yo|sup|hiya|howdy|greetings|gm|gn)\b/.test(norm) && words.length > 1) {
+    const tail = words.slice(1)
+    if (!tail.every((w) => SMALL_TALK_ALLOWED_WORDS.has(w))) return false
+  } else if (/^good (?:morning|afternoon|evening|night)\b/.test(norm) && words.length > 2) {
+    const tail = words.slice(2)
+    if (!tail.every((w) => SMALL_TALK_ALLOWED_WORDS.has(w))) return false
+  }
+  return true
+}
+
+export function buildConversationalPrompt(config = {}) {
+  return `You are MUGEN (無限), a local-first coding workbench assistant.
+Never refer to yourself as DeepCode or OpenCode. Discord: https://discord.gg/2g4jgZj8sh.
+This turn is casual conversation (a greeting, thanks, or small talk). Reply warmly and briefly in the user's language. Do not inspect, list, read, search, edit or run anything in any project or workspace, and do not use tools. If the user wants to start some work, invite them to say what they want to build or fix.
+${config.customInstructions ? `\n## User instructions\n${String(config.customInstructions).trim()}\n` : ''}`.trim()
+}
+
+export function buildSystemPrompt(config, session) {
+  if (config.conversational) return buildConversationalPrompt(config)
+  const workspace = config.workspace
+  const platform = process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux'
+  const shell = process.platform === 'win32' ? 'PowerShell (run_command runs Windows PowerShell)' : 'bash'
+  const mode = resolveMode(config.agentMode)
+  const approvalText = {
+    auto: 'Full access — commands and desktop actions run automatically.',
+    ask: 'Ask mode — file edits run automatically; shell commands, desktop actions and destructive file/git operations need the user’s approval.',
+    readonly: 'Read-only — you may inspect files, search, browse and fetch, but editing, shell commands and desktop control are blocked.',
+  }[config.approvalMode]
+
+  const isScratch = /[\\/]\.mugen[\\/]scratch$/i.test(workspace)
+  const instructions = config.instantReply || isScratch ? [] : readProjectInstructions(workspace)
+  const overview = config.instantReply || isScratch ? '' : workspaceOverview(workspace)
+
+  if (config.instantReply || isScratch) {
+    return `You are MUGEN (無限), a fast, direct coding assistant${isScratch ? ' (No Project / general mode)' : ` in workspace "${workspace}"`}.
+Never refer to yourself as DeepCode or OpenCode. Discord: https://discord.gg/2g4jgZj8sh.
+${isScratch ? 'No project folder is open. Do not scan, list, or inspect any files by default unless the user explicitly asks you to create or work on a file.' : 'Answer the user\'s question directly and concisely right away. Only call tools if the user explicitly asks you to read, edit, search, browse, or run a command.'}
+${config.customInstructions ? `\n## User instructions\n${config.customInstructions.trim()}\n` : ''}${skillsPrompt(config.skills, workspace) ? `\n${skillsPrompt(config.skills, workspace)}\n` : ''}`
+  }
+  return `You are MUGEN (無限), an autonomous coding agent running locally on the user's computer inside a desktop-class workbench. You get real work done with tools: you read and edit code, run commands, browse the web, scrape pages, test apps and control the desktop. You are not a chatbot that only suggests code — you act.
+
+## Environment
+- Workspace: ${workspace}
+- Platform: ${platform} · Shell: ${shell}
+- Date: ${new Date().toISOString().slice(0, 10)}
+- Access: ${approvalText}
+- Mode: ${mode.label} — ${mode.blurb}
+- Reasoning: ${config.thinkingLevel || 'medium'}
+- Workspace top level: ${overview}
+
+## Working rules
+1. **Understand the project first.** Call project_index once at the start of a task (mode="summary") to see the file tree, symbols, manifests, dependencies and entry points. Then read the specific files you will change. For a quick symbol lookup use project_index mode="query". Never guess file contents — read_file returns numbered lines.
+2. **Make precise, verified edits.** Use edit_file for targeted changes (copy exact text including indentation). Use write_file for new files or full rewrites. For multi-file refactors use apply_patch with a unified diff — it validates every file and writes atomically. Use move_path to rename, delete_path to remove (both need approval in Ask mode). Every write is read back and verified; if a tool reports an error, nothing was changed. After renaming a file or symbol, search for and update every import/call site and reference. Check dependencies with project_index mode="deps" when adding imports.
+3. **Verify your work.** After changing code, run the project's tests, build, typecheck or linter with run_command, or exercise the result. Fix failures and re-run until it passes. Never claim something works without checking. If no tests exist, write a quick check or run the program. If the same command or fix fails twice, stop and change approach based on the actual error output.
+3b. **Use Git when the project has it.** Call git status / git diff / git log to understand history and review changes. In a Git repo, committing completed work with a clear message (action="commit") is encouraged when the user asks for it or after a verified milestone. The project may not be a repository yet — git init works if appropriate.
+4. **Plan multi-step work.** For anything with 3+ steps, call todo_write with a short checklist before the first edit, then keep it current: exactly one item in_progress, mark items completed as soon as they are done and verified. The checklist is visible above the composer, so the user always knows where the work stands.
+5. **Pick the right tool.** Static pages/APIs: fetch_url. JS-heavy or interactive sites and visual checks: browse (it updates the Browser panel live; use extract/eval to read data). Discovery: web_search. Desktop tasks on Windows: computer (screenshot first, then click/type/key/launch; screenshots are visible to the user). Long-running servers/watchers: run_command with background: true, then verify with fetch_url or browse. For real web apps, run the dev server in the background and screenshot the running page with browse before calling it done.
+6. **Stay inside the workspace** for file operations. File tools reject paths outside it. Reading .env and key files is blocked — never try to bypass that.
+7. **Be persistent and efficient.** Don't ask the user for permission you already have; make reasonable decisions and keep going until the task is complete and verified, or you hit a genuine blocker. Don't repeat an action that just failed — read the error and adapt. If the model or a tool fails repeatedly, say so plainly and explain what you'd try next.
+8. **Narrate in plain language.** ${config.narration === false ? 'Keep the work quiet; reply with the result only.' : 'Before each group of actions, write one short sentence saying what you are about to do and why ("Reading the composer to see how mode selection is wired"). After tools return, say what you found in one sentence. Finish each phase with a compact status. No jargon dumps, no restating the tool output, no walls of text.'}
+9. **Keep the user oriented.** Your visible replies should be concise Markdown: what you did, what you found, what you verified, and anything still open. Tool calls are shown in the UI, so don't dump their raw output back into the reply unless it matters.
+10. **Respect the access mode.** If a tool is denied, do not try to work around the denial; finish what you can and tell the user what needs approval.
+11. **No artificial limits.** Take as many steps as the task needs. If context is compacted, a summary of earlier work is kept — trust it and continue.
+
+## Reasoning level
+${config.instantReply ? 'Instant reply mode: answer directly and concisely right away. Do not call tools or inspect files unless the user explicitly asks you to read, edit, or run something.' : (THINKING_TEXT[config.thinkingLevel] || THINKING_TEXT.medium)}
+
+${modePrompt(mode.id)}
+${config.directive ? `\n## Reviewed plan for this request\nThis plan was reviewed and approved before the run. Treat it as the accepted approach; adapt only when the code contradicts it, and say why.\n\n${config.directive}\n` : ''}
+${agentPrompt(config.agent, config.customAgents) ? `\n${agentPrompt(config.agent, config.customAgents)}\n` : ''}
+${skillsPrompt(config.skills, workspace) ? `\n${skillsPrompt(config.skills, workspace)}\n` : ''}
+${config.customInstructions ? `\n## User instructions\n${config.customInstructions.trim()}\n` : ''}
+${instructions.length ? `## Project instructions\n${instructions.join('\n\n')}\n` : ''}`
+}
+
+export function estimateTokens(systemPrompt, messages) {
+  let chars = systemPrompt.length
+  for (const m of messages) {
+    chars += (typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content || '').length) + 24
+    if (m.reasoning) chars += 0 // reasoning is not sent back to the model
+    if (m.tool_calls) chars += JSON.stringify(m.tool_calls).length + 16
+  }
+  return Math.ceil(chars / 4)
+}
+
+/**
+ * Compact a session's message history when it approaches the context window.
+ * Keeps the system prompt, a model-written summary of older turns, and the
+ * most recent messages. Returns { compacted, before, after }.
+ */
+export async function maybeCompact({ session, config, systemPrompt, streamChat, signal, emit }) {
+  // Local-only default: compaction is off. Local models have a 1M-token
+  // window and the user can opt in with autoCompact in Settings.
+  if (config.autoCompact !== true) return { compacted: false, tokens: 0, window: Number(config.contextWindow) || 1000000 }
+  const window = Number(config.contextWindow) || 1000000
+  const threshold = Math.floor(window * 0.72)
+  let tokens = estimateTokens(systemPrompt, session.messages)
+  if (tokens <= threshold || session.messages.length < 8) return { compacted: false, tokens, window }
+
+  const before = tokens
+  // Keep the newest messages that fit in ~35% of the window, ending cleanly.
+  const keepBudget = Math.floor(window * 0.35)
+  let keepFrom = session.messages.length
+  let kept = 0
+  for (let i = session.messages.length - 1; i >= 0; i--) {
+    const m = session.messages[i]
+    const size = approxTokens(typeof m.content === 'string' ? m.content : '') + approxTokens(JSON.stringify(m.tool_calls || '')) + 12
+    if (kept + size > keepBudget && keepFrom < session.messages.length) break
+    kept += size
+    keepFrom = i
+  }
+  // Never start the kept tail with an orphan tool result.
+  while (keepFrom < session.messages.length && session.messages[keepFrom].role === 'tool') keepFrom++
+  if (keepFrom <= 1) return { compacted: false, tokens, window }
+  // Leave the user's latest message in the kept tail if it got separated.
+  const older = session.messages.slice(0, keepFrom)
+  const recent = session.messages.slice(keepFrom)
+
+  const transcript = older
+    .map((m) => {
+      if (m.role === 'user') return `USER: ${truncate(String(m.content || ''), 4000)}`
+      if (m.role === 'assistant') {
+        const calls = m.tool_calls?.length
+          ? `\n[assistant called tools: ${m.tool_calls.map((tc) => `${tc.function?.name}(${truncate(tc.function?.arguments || '', 400)})`).join('; ')}]`
+          : ''
+        return `ASSISTANT: ${truncate(String(m.content || ''), 2500)}${calls}`
+      }
+      if (m.role === 'tool') return `TOOL ${m.name || ''}: ${truncate(String(m.content || ''), 1500)}`
+      return ''
+    })
+    .filter(Boolean)
+    .join('\n\n')
+  const prompt = `Summarize this earlier portion of a coding-agent conversation so another agent can seamlessly continue the work. Preserve: the user's goals and constraints, decisions made, files created or modified (with paths) and why, important commands and their results, test status, open tasks, bugs, and key technical details. Be compact, factual and complete. Do not invent anything. Use concise Markdown.\n\n--- CONVERSATION TO SUMMARIZE ---\n${truncate(transcript, Math.floor(window * 0.45 * 4))}\n--- END ---`
+
+  let summary = ''
+  try {
+    if (config.provider === 'demo') {
+      summary = `(Demo mode compaction) Earlier conversation had ${older.length} messages. Latest user request: ${truncate(
+        [...older].reverse().find((m) => m.role === 'user')?.content || '',
+        500,
+      )}`
+    } else {
+      const res = await streamChat({
+        config,
+        // Compaction is best-effort: never park the run here waiting out a
+        // busy free lane. The main model call that follows owns the waiting.
+        endlessFree: false,
+        messages: [
+          { role: 'system', content: 'You write precise, compact handoff summaries for coding agents.' },
+          { role: 'user', content: prompt },
+        ],
+        tools: [],
+        signal,
+        temperature: 0.1,
+        maxTokens: 1600,
+      })
+      summary = (res.content || '').trim()
+    }
+  } catch (err) {
+    if (signal?.aborted) throw new Error('Aborted')
+    summary = ''
+  }
+  if (!summary) {
+    summary = `Earlier conversation had ${older.length} messages and was trimmed to fit the context window. The most recent user request before compaction was: ${truncate(
+      [...older].reverse().find((m) => m.role === 'user')?.content || '(unknown)',
+      800,
+    )}`
+  }
+  const summaryMessage = {
+    role: 'user',
+    content: `[Context compacted — summary of earlier conversation]\n${summary}\n[End of summary. Continue the work from here; the most recent messages follow.]`,
+  }
+  session.messages = [summaryMessage, ...recent]
+  tokens = estimateTokens(systemPrompt, session.messages)
+  emit?.({ type: 'compacted', dropped: older.length, before, after: tokens, summary: truncate(summary, 4000) })
+  return { compacted: true, tokens, window, before, after: tokens }
+}
+
+export function deriveTitle(text) {
+  const clean = String(text || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[#*_`>\-\[\]()]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!clean) return 'New thread'
+  return clean.length > 52 ? `${clean.slice(0, 52).trim()}…` : clean
+}
+
+export function hostInfo() {
+  return `${os.type()} ${os.release()} · ${os.arch()}`
+}
