@@ -4,9 +4,24 @@
   "private": true,
   "type": "module",
   "description": "MUGEN — an unbounded, local-first coding agent with a monochrome workbench.",
+  "license": "MIT",
   "scripts": {
+    "dev": "concurrently -k -n server,web -c white,gray \"node --watch server/index.js\" \"vite\"",
     "build": "node scripts/install-update.mjs",
-    "start": "node scripts/start.mjs --web"
+    "build:landing": "vite build --config vite.landing.config.ts",
+    "rust:build": "node scripts/build-rust.mjs",
+    "desktop:build": "node scripts/build-rust.mjs desktop",
+    "setup:build": "node scripts/build-setup.mjs",
+    "start": "node scripts/start.mjs",
+    "start:agent": "node scripts/start.mjs agent",
+    "start:web": "node scripts/start.mjs web",
+    "test": "node --test test/*.test.js",
+    "test:ui": "node test/ui.e2e.mjs",
+    "test:site": "node showcase/site/scripts/verify.mjs",
+    "showcase": "node showcase/build.mjs",
+    "cloudflare:deploy": "node cloudflare/deploy.mjs",
+    "mock": "node test/mock-openai.js",
+    "update:build": "node scripts/build-update.mjs"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^5.2.5",
@@ -24,7 +39,19 @@
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1"
   },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.5.0",
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  },
   "engines": {
     "node": ">=22"
+  },
+  "optionalDependencies": {
+    "@opencode/cli": "^2.5.1"
   }
 }
