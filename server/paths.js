@@ -38,6 +38,32 @@ export function ensureHome() {
   try { fs.mkdirSync(path.join(MUGEN_HOME, 'scratch'), { recursive: true }) } catch {}
 }
 
+/**
+ * No-project workspaces. Each thread started without a project gets its own
+ * folder, MUGEN_HOME/scratch-threads/<thread id>, so a new thread never sees an
+ * older thread's files. MUGEN_HOME/scratch is the shared folder that threads
+ * created before v2.0.1 still use.
+ */
+export const SCRATCH_DIR = path.join(MUGEN_HOME, 'scratch')
+export const SCRATCH_THREADS_DIR = path.join(MUGEN_HOME, 'scratch-threads')
+export const SCRATCH_RE = /[\\/]\.mugen[\\/](?:scratch|scratch-threads[\\/][^\\/]+)[\\/]?$/i
+
+export function isScratchWorkspace(dir) {
+  if (!dir) return false
+  const abs = path.resolve(String(dir))
+  if (SCRATCH_RE.test(abs)) return true
+  const rel = path.relative(MUGEN_HOME, abs)
+  return rel === 'scratch' || (/^scratch-threads[\\/][^\\/]+$/.test(rel))
+}
+
+/** The no-project folder of one thread (created on demand). */
+export function threadScratchDir(sessionId) {
+  const safe = String(sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'default'
+  const dir = path.join(SCRATCH_THREADS_DIR, safe)
+  fs.mkdirSync(dir, { recursive: true })
+  return dir
+}
+
 /** Save a binary or text artifact under MUGEN_HOME/artifacts and return its public URL. */
 export function saveArtifact(data, ext = 'png', prefix = 'artifact') {
   ensureHome()

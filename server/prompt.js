@@ -5,6 +5,7 @@ import { approxTokens, truncate } from './util.js'
 import { modePrompt, resolveMode } from './modes.js'
 import { agentPrompt } from './agents.js'
 import { skillsPrompt } from './skills.js'
+import { isScratchWorkspace } from './paths.js'
 
 const THINKING_TEXT = {
   off: 'Reasoning: minimal. Decide and act; do not narrate internal deliberation.',
@@ -150,7 +151,7 @@ export function buildSystemPrompt(config, session) {
     readonly: 'Read-only — you may inspect files, search, browse and fetch, but editing, shell commands and desktop control are blocked.',
   }[config.approvalMode]
 
-  const isScratch = /[\\/]\.mugen[\\/]scratch$/i.test(workspace)
+  const isScratch = isScratchWorkspace(workspace)
   const instructions = config.instantReply || isScratch ? [] : readProjectInstructions(workspace)
   const overview = config.instantReply || isScratch ? '' : workspaceOverview(workspace)
 

@@ -21,6 +21,7 @@ import { buildMcpToolsMap } from './mcp.js'
 import { MODE_IDS, isReadOnlyMode, modePrompt, resolveMode } from './modes.js'
 import { agentPrompt, listAgents, resolveAgent } from './agents.js'
 import { resolveSkills, skillsPrompt } from './skills.js'
+import { isScratchWorkspace } from './paths.js'
 
 const KEEP_FINISHED_RUNS = 80
 const KUBE = 30_000 // max tool result chars sent back to the model
@@ -356,7 +357,7 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
     }
     let lastStderr = ''
     let snapshotBefore = new Map()
-    const isScratch = /[\\/]\.mugen[\\/]scratch$/i.test(cfg.workspace)
+    const isScratch = isScratchWorkspace(cfg.workspace)
     const skipSnap = cfg.approvalMode === 'readonly' || Boolean(cfg.instantReply) || Boolean(cfg.conversational) || isScratch
     if (!skipSnap) {
       try { snapshotBefore = snapshotWorkspace(cfg.workspace) } catch {}

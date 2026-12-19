@@ -32,7 +32,7 @@ import { listTreeLevel, resolveInWorkspace, relPath, isSensitiveRead } from './t
 import { getCachedIndex, invalidateIndex } from './tools/project.js'
 import { gitInfo, gitMutate } from './git.js'
 import { pickFolder } from './folder-picker.js'
-import { ARTIFACTS_DIR, MUGEN_HOME, REAL_HOME, saveArtifact } from './paths.js'
+import { ARTIFACTS_DIR, MUGEN_HOME, REAL_HOME, saveArtifact, isScratchWorkspace, threadScratchDir } from './paths.js'
 import {
   loadMegHistory, clearMegHistory, deleteMegMessage, loadMegMemory, addMegMemory, deleteMegMemory, clearMegMemory, runMegTurn,
 } from './meg.js'
@@ -1106,15 +1106,42 @@ app.get('/api/sessions', (req, res) => {
   res.json({ sessions: listSessions() })
 })
 
+/**
+ * Point the app at another no-project folder (one thread's scratch folder).
+ * Lighter than a project switch: the browser and project apps stay as they are.
+ */
+function switchScratchWorkspace(dir) {
+  const cfg = loadConfig()
+  if (path.resolve(cfg.workspace || '') === path.resolve(dir)) return cfg
+  fs.mkdirSync(dir, { recursive: true })
+  const next = saveConfig({ workspace: dir })
+  invalidateIndex(cfg.workspace)
+  invalidateIndex(dir)
+  watchWorkspace(dir)
+  return next
+}
+
 app.post('/api/sessions', (req, res) => {
   const cfg = loadConfig()
   const session = createSession({ workspace: cfg.workspace, title: (req.body?.title || 'New thread').slice(0, 80) })
-  res.status(201).json({ session: { ...session, activeRun: null } })
+  // No project open: the new thread starts in its own empty folder.
+  let config = null
+  if (isScratchWorkspace(cfg.workspace)) {
+    session.workspace = threadScratchDir(session.id)
+    saveSession(session)
+    config = publicConfig(switchScratchWorkspace(session.workspace))
+  }
+  res.status(201).json({ session: { ...session, activeRun: null }, config })
 })
 
 app.get('/api/sessions/:id', (req, res) => {
   const session = getSession(req.params.id)
   if (!session) { res.status(404).json({ error: 'Thread not found.' }); return }
+  // In no-project mode, opening a thread opens that thread's own folder.
+  const cur = loadConfig()
+  if (isScratchWorkspace(cur.workspace) && isScratchWorkspace(session.workspace)) {
+    try { switchScratchWorkspace(session.workspace) } catch {}
+  }
   res.json({
     ...session,
     activeRun: runtime.getActiveRunForSession(session.id),
@@ -1410,7 +1437,7 @@ app.get('/api/fs/browse', (req, res) => {
   const envProfile = process.platform === 'win32' ? (process.env.USERPROFILE || '') : ''
   const userHome = [winProfileMatch?.[1], envProfile, os.userInfo?.()?.homedir, rawHome]
     .find((p) => p && !/[\\/]AppData[\\/]/i.test(p) && fs.existsSync(p)) || rawHome
-  const defaultDir = cfg.workspace && !/[\\/]\.mugen[\\/]scratch$/i.test(cfg.workspace) ? cfg.workspace : userHome
+  const defaultDir = cfg.workspace && !isScratchWorkspace(cfg.workspace) ? cfg.workspace : userHome
   const raw = req.query.path ? String(req.query.path) : defaultDir
   let current = path.resolve(raw)
   if (!fs.existsSync(current) || !fs.statSync(current).isDirectory()) {
@@ -1555,8 +1582,11 @@ app.post('/api/workspace', asyncRoute(async (req, res) => {
 }))
 
 app.post('/api/workspace/quick', asyncRoute(async (req, res) => {
-  const scratchDir = path.join(MUGEN_HOME, 'scratch')
+  // The current thread's own no-project folder (shared legacy folder without one).
+  const session = req.body?.sessionId ? getSession(String(req.body.sessionId)) : null
+  const scratchDir = session ? threadScratchDir(session.id) : path.join(MUGEN_HOME, 'scratch')
   fs.mkdirSync(scratchDir, { recursive: true })
+  if (session && session.workspace !== scratchDir) { session.workspace = scratchDir; saveSession(session) }
   const cfg = loadConfig()
   const changed = path.resolve(cfg.workspace) !== path.resolve(scratchDir)
   if (changed) {
@@ -1879,7 +1909,7 @@ app.use((err, req, res, next) => {
 })
 
 function updateDiscordPresence(cfg = loadConfig()) {
-  const isScratch = /[\\/]\.mugen[\\/]scratch$/i.test(cfg.workspace || '')
+  const isScratch = isScratchWorkspace(cfg.workspace || '')
   const folder = isScratch ? 'No Project' : (path.basename(cfg.workspace || '') || 'Workspace')
   const modelName = String(cfg.model || 'MUGEN').replace(/^(?:opencode|kilo-auto|kilo|mugen)\//i, '').replace(/(?::free|-free)$/i, '')
   discordRpc.setActivity({

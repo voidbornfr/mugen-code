@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.0.1 (2026-12-19)
+
+### Fixed
+- **Coding works again after updating**: the 2.0 update removed the coding agent on some PCs ("MUGEN CLI is not installed"). It is reinstalled automatically, with automatic IP rotation as before.
+- **New threads start clean in No project**: each thread without a project now has its own folder, so a new thread no longer shows the old thread's files.
+
 ## v2.0.0 — MUGEN 2.0 (2026-12-19)
 
 ![MUGEN 2.0](public/whats-new/v2-banner.png)
