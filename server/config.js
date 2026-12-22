@@ -438,6 +438,13 @@ function normalizeAgentSettings(cfg) {
 }
 
 const THEME_IDS = ['monochrome', 'midnight', 'violet', 'ember', 'forest', 'ocean', 'rose', 'custom']
+// Image generation now uses free keyless providers (see server/image-gen.js).
+// Drop the old Cloudflare Workers AI image fields, including any saved token.
+const LEGACY_IMAGE_KEYS = ['cfAiAccountId', 'cfAiToken', 'cfAiModel', 'cfImageWorkerUrl']
+
+function normalizeImageGenSettings(cfg) {
+  for (const key of LEGACY_IMAGE_KEYS) delete cfg[key]
+}
 
 function normalizeHexColor(value, fallback) {
   let s = String(value || '').trim()
@@ -519,6 +526,8 @@ export function loadConfig({ fresh = false } = {}) {
   cfg.cfRelayUrls = normalizeRelayUrls(cfg.cfRelayUrls)
   cfg.cfRelayKey = typeof cfg.cfRelayKey === 'string' ? cfg.cfRelayKey.trim() : ''
   cfg.cfRelayDirectFallback = cfg.cfRelayDirectFallback === true
+  // Remove legacy Cloudflare AI image fields (also covers hand-edited configs).
+  normalizeImageGenSettings(cfg)
   // Exit-IP rotation fields (also covers hand-edited config.json files).
   cfg.exitIpRotation = cfg.exitIpRotation !== false
   cfg.exitIpMode = EXIT_IP_MODES.includes(cfg.exitIpMode) ? cfg.exitIpMode : 'auto'
@@ -599,6 +608,8 @@ export function saveConfig(patch) {
   next.cfRelayDirectFallback = Boolean(next.cfRelayDirectFallback)
   next.cfRelayUrls = normalizeRelayUrls(next.cfRelayUrls)
   next.cfRelayKey = String(next.cfRelayKey || '').trim()
+
+  normalizeImageGenSettings(next)
 
   if (next.provider !== 'custom' && !PROVIDERS[next.provider]) next.provider = 'opencode-cli'
   if (next.provider === 'mugen-free') next.defaultLaneMigrated = true

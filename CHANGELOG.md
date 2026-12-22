@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.0.2 (2026-12-22)
+
+### New
+- **Images right in the chat** — while an image is being made you see a live "Creating image" animation, then the picture appears in the chat with a download button.
+- **Sub-agents** — the agent can start several helpers at once (research, finding code, review, coding) and use their results to finish faster.
+
+### Improved
+- **Free image generation that works** — images now come from a free FLUX model with a backup service. No account or key needed, and no more "Invalid credential" errors with MUGEN models.
+- **Cleaner to-do list** — only real steps, as many as the job needs, with the current step clearly marked and finished steps crossed out.
+- **Summary at the end** — the agent's wrap-up now appears after its work, not at the top.
+
+### Fixed
+- **Setup stuck on "Auto-update from GitHub"** — Setup no longer hangs: downloads are faster, every step shows a live timer and has a time limit, and if the update can't finish Setup installs the bundled version instead.
+
 ## v2.0.1 (2026-12-19)
 
 ### Fixed

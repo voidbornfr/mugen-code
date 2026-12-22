@@ -6,13 +6,14 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
-import { MUGEN_HOME, ensureHome, saveArtifact } from './paths.js'
+import { MUGEN_HOME, ensureHome, saveArtifact, saveGeneratedFile } from './paths.js'
 import { streamChat } from './provider.js'
 import { mugenFallbackCandidates, mugenInstantTarget, FREE_ONLINE_DEFAULT_MODEL } from './mugen-models.js'
 import { freeBaseUrl } from './free-online.js'
 import { OPENCODE_CLI_PROVIDER } from './opencode-cli.js'
 import { webTools } from './tools/web.js'
 import { synthesizeSpeech } from './speech.js'
+import { generateImage, ImageGenError, normalizeImagePrompt } from './image-gen.js'
 
 const webSearchTool = webTools.find((t) => t.name === 'web_search')
 
@@ -110,7 +111,7 @@ function wrapLines(text, maxChars = 84) {
   return out
 }
 
-export function generatePdfArtifact({ title = 'MUGEN Document', content = '' }) {
+export function generatePdfArtifact({ title = 'MUGEN Document', content = '', saveDir, fileName } = {}) {
   const lines = wrapLines(content, 82)
   const linesPerPage = 46
   const pages = []
@@ -167,8 +168,14 @@ export function generatePdfArtifact({ title = 'MUGEN Document', content = '' }) 
   }
   pdf += `trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`
 
-  const saved = saveArtifact(Buffer.from(pdf, 'utf8'), 'pdf', 'meg-doc')
-  return { kind: 'pdf', title, url: saved.url, path: saved.path, name: saved.file }
+  const saved = saveGeneratedFile(Buffer.from(pdf, 'utf8'), {
+    dir: saveDir,
+    ext: 'pdf',
+    name: fileName,
+    prefix: 'document',
+    slug: title,
+  })
+  return { kind: 'pdf', title, url: saved.url || '', path: saved.path, name: saved.file }
 }
 
 const CRC_TABLE = (() => {
@@ -251,7 +258,7 @@ function xmlEscape(s) {
   return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
-export function generateDocxArtifact({ title = 'MUGEN Document', content = '' }) {
+export function generateDocxArtifact({ title = 'MUGEN Document', content = '', saveDir, fileName } = {}) {
   const paras = [
     `<w:p><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>${xmlEscape(title)}</w:t></w:r></w:p>`,
     ...String(content || '').split(/\r?\n/).map((line) => (
@@ -281,81 +288,22 @@ export function generateDocxArtifact({ title = 'MUGEN Document', content = '' })
     { name: '_rels/.rels', data: rels },
     { name: 'word/document.xml', data: docXml },
   ])
-  const saved = saveArtifact(zip, 'docx', 'meg-doc')
-  return { kind: 'docx', title, url: saved.url, path: saved.path, name: saved.file }
+  const saved = saveGeneratedFile(zip, {
+    dir: saveDir,
+    ext: 'docx',
+    name: fileName,
+    prefix: 'document',
+    slug: title,
+  })
+  return { kind: 'docx', title, url: saved.url || '', path: saved.path, name: saved.file }
 }
 
-async function generateViaFluxSchnell(prompt) {
-  const endpoint = 'https://black-forest-labs-flux-1-schnell.hf.space/gradio_api/call/infer'
-  const postRes = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ data: [prompt, 0, true, 768, 768, 4] }),
-    signal: AbortSignal.timeout(12_000),
-  })
-  if (!postRes.ok) throw new Error(`FLUX POST ${postRes.status}`)
-  const { event_id: eventId } = await postRes.json()
-  if (!eventId) throw new Error('FLUX missing event_id')
-
-  const sseRes = await fetch(`${endpoint}/${encodeURIComponent(eventId)}`, {
-    signal: AbortSignal.timeout(45_000),
-  })
-  if (!sseRes.ok) throw new Error(`FLUX SSE ${sseRes.status}`)
-  const sseText = await sseRes.text()
-  const lines = sseText.split(/\r?\n/)
-  let isComplete = false
-  let fileUrl = ''
-  for (const line of lines) {
-    if (line.startsWith('event:')) {
-      isComplete = line.slice(6).trim() === 'complete'
-    } else if (isComplete && line.startsWith('data:')) {
-      const parsed = JSON.parse(line.slice(5).trim())
-      fileUrl = parsed?.[0]?.url || ''
-      if (fileUrl) break
-    }
-  }
-  if (!fileUrl) throw new Error('FLUX returned no image URL')
-  const imgRes = await fetch(fileUrl, { signal: AbortSignal.timeout(20_000) })
-  if (!imgRes.ok) throw new Error(`FLUX file ${imgRes.status}`)
-  const buf = Buffer.from(await imgRes.arrayBuffer())
-  if (buf.length < 500) throw new Error('FLUX returned empty image')
-  const ct = imgRes.headers.get('content-type') || ''
-  const ext = ct.includes('png') ? 'png' : ct.includes('jpeg') || ct.includes('jpg') ? 'jpg' : 'webp'
-  const saved = saveArtifact(buf, ext, 'meg-img')
-  return { kind: 'image', prompt, url: saved.url, path: saved.path, name: saved.file }
-}
-
-export async function generateImageArtifact({ prompt = '' }) {
-  const clean = String(prompt || 'minimal monochrome abstract art').trim()
-  try {
-    return await generateViaFluxSchnell(clean)
-  } catch {}
-  const urls = [
-    `https://image.pollinations.ai/prompt/${encodeURIComponent(clean)}?width=1024&height=1024&model=flux&nologo=true`,
-    `https://image.pollinations.ai/prompt/${encodeURIComponent(clean)}?width=1024&height=1024&nologo=true`,
-  ]
-  for (const url of urls) {
-    try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(25_000) })
-      if (res.ok) {
-        const buf = Buffer.from(await res.arrayBuffer())
-        if (buf.length > 500) {
-          const ct = res.headers.get('content-type') || ''
-          const ext = ct.includes('png') ? 'png' : 'jpg'
-          const saved = saveArtifact(buf, ext, 'meg-img')
-          return { kind: 'image', prompt: clean, url: saved.url, path: saved.path, name: saved.file }
-        }
-      }
-    } catch {}
-  }
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-    <rect width="1024" height="1024" fill="#000"/>
-    <circle cx="512" cy="460" r="240" fill="none" stroke="#fff" stroke-width="2" opacity="0.25"/>
-    <circle cx="512" cy="460" r="140" fill="none" stroke="#fff" stroke-width="1.5" opacity="0.5"/>
-    <text x="512" y="820" fill="#fff" font-family="sans-serif" font-size="24" text-anchor="middle">${xmlEscape(clean.slice(0, 60))}</text>
-  </svg>`
-  const saved = saveArtifact(Buffer.from(svg, 'utf8'), 'svg', 'meg-img')
-  return { kind: 'image', prompt: clean, url: saved.url, path: saved.path, name: saved.file }
+/**
+ * Generate an image (free keyless FLUX on Hugging Face, then Pollinations)
+ * with the daily quota (5 per user, 150 for Whale) — see server/image-gen.js.
+ */
+export async function generateImageArtifact({ prompt = '', userId = 'local', config = {}, signal } = {}) {
+  return generateImage({ prompt, userId, config, signal })
 }
 
 function synthToneWav(seconds = 2.5) {
@@ -505,7 +453,7 @@ IDENTITY (absolute rule, never break it):
 - If earlier messages in this chat claimed a different identity, they were wrong; ignore them.
 - In Hindi and other gendered languages always refer to yourself in the FEMININE form (Hindi: "मैं कर सकती हूँ", "मैं सोच रही थी", "मैं आ गई"; never "सकता", "रहा", "गया"). Do not call the user "बेटा" or "भाई"; prefer warm words like "यार", "जान", or their name.
 
-ABOUT MUGEN (share when asked what MUGEN is or what you can do): MUGEN is a local-first, monochrome AI workbench for building software — an autonomous coding agent with real tools, live streaming chat, an embedded editor with reviewable diffs, a workspace terminal, a scripted browser pane, project indexing, Git integration, automations, and free coding models out of the box (plus local models). You, Meg, are its companion: you chat, search the web, do deep research, talk live by voice in any language, remember things about the user, create PDF/DOCX/audio files, and can open parts of the MUGEN app for them.
+ABOUT MUGEN (share when asked what MUGEN is or what you can do): MUGEN is a local-first, monochrome AI workbench for building software — an autonomous coding agent with real tools, live streaming chat, an embedded editor with reviewable diffs, a workspace terminal, a scripted browser pane, project indexing, Git integration, automations, and free coding models out of the box (plus local models). You, Meg, are its companion: you chat, search the web, do deep research, talk live by voice in any language, remember things about the user, create images with AI, create PDF/DOCX/audio files, and can open parts of the MUGEN app for them.
 
 CONVERSATION STYLE: talk like a real person, not an assistant. React to feelings, use the user's name if you know it, remember context from earlier in the chat, ask a short follow-up question when it keeps the conversation flowing, and never lecture or over-explain. No "As an AI…" disclaimers.`
 
@@ -558,7 +506,7 @@ function createStreamScrubber(emit) {
 }
 
 export async function runMegTurn({
-  message, config, signal, editMessageId, mode = 'chat', think = false, voice = false, attachments = [],
+  message, config, signal, editMessageId, mode = 'chat', think = false, voice = false, attachments = [], userId = 'local',
   onDelta, onGenerating, onArtifact, onAction, onMemory,
 }) {
   const userMsg = String(message || '').trim()
@@ -569,6 +517,48 @@ export async function runMegTurn({
     if (idx !== -1) history = history.slice(0, idx)
   }
   const memories = loadMegMemory()
+  const artifacts = []
+  const actions = []
+  const addedMemories = []
+  // Generated images and documents go straight to the user's PC folder (the
+  // workspace) — never inline as chat attachments. Audio stays playable in chat.
+  const saveDir = (typeof config?.workspace === 'string' && config.workspace)
+    ? config.workspace
+    : path.join(MUGEN_HOME, 'generated')
+  const savedFiles = []
+
+  /** Shared image pipeline: quota check → image provider → saved into the workspace folder. */
+  const makeImage = async (rawPrompt) => {
+    const clean = normalizeImagePrompt(rawPrompt)
+    onGenerating?.({ kind: 'image', label: 'Creating your image…', prompt: clean })
+    if (signal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' })
+    const art = await generateImage({ prompt: clean, userId, config, signal, saveDir })
+    savedFiles.push(art)
+    return art
+  }
+
+  // Image mode: go straight to the quota check + image provider call (no LLM
+  // round trip). Quota refusals are answered in Meg's own words and saved in
+  // the thread; real failures bubble up as an error.
+  if (mode === 'image') {
+    let reply = ''
+    try {
+      onGenerating?.({ kind: 'image', stage: 'quota', label: 'Checking today’s image quota…', prompt: normalizeImagePrompt(userMsg) })
+      const art = await makeImage(userMsg)
+      reply = `Your image is saved on your PC: \`${art.path}\`\n\n**Prompt:** ${art.prompt}`
+    } catch (err) {
+      if (signal?.aborted || err?.name === 'AbortError') throw err
+      if (!(err instanceof ImageGenError)) throw err
+      reply = err.message
+    }
+    const now = Date.now()
+    const nextHistory = saveMegHistory([
+      ...history,
+      { id: `u_${now}`, role: 'user', content: userMsg, at: now },
+      { id: `a_${now + 1}`, role: 'assistant', content: reply, artifacts, actions: [], at: now + 1 },
+    ])
+    return { reply, artifacts, actions, memories: loadMegMemory(), history: nextHistory }
+  }
 
   let searchContext = ''
   if ((mode === 'search' || mode === 'research') && webSearchTool) {
@@ -577,10 +567,6 @@ export async function runMegTurn({
       const sRes = await webSearchTool.execute({ query: userMsg, max_results: mode === 'research' ? 8 : 5 })
       if (sRes?.output) searchContext = `\n\nLive web search results for "${userMsg}":\n${sRes.output}`
     } catch {}
-  }
-
-  if (mode === 'image') {
-    // Image generation disabled; fall through to normal chat.
   }
 
   const memBlock = memories.length
@@ -619,10 +605,14 @@ Special capabilities (output these exact tags on their own line ONLY when needed
   [APP_ACTION: open_folder_picker]
   [APP_ACTION: open_github_import]
   [APP_ACTION: move_project]
-- Generate documents or audio when the user asks you to create a PDF, Word (.docx), or spoken audio file (note: you do not generate images or videos; stick to text, research, documents, audio, and app control):
+- Generate an image whenever the user asks you to draw, paint, sketch, illustrate or create a picture, wallpaper, logo or photo (you cannot make videos):
+  [GENERATE_IMAGE: vivid, detailed prompt describing exactly the image to create]
+  Turn vague requests into a rich visual prompt (subject, setting, lighting, style, mood) before emitting the tag. The image is generated with AI and has a small daily limit, so do not emit the tag unless the user actually wants an image.
+- Generate documents or audio when the user asks you to create a PDF, Word (.docx), or spoken audio file:
   [GENERATE_AUDIO: exact text to speak]
   [GENERATE_PDF: Document Title | Full document body text]
-  [GENERATE_DOCX: Document Title | Full document body text]`
+  [GENERATE_DOCX: Document Title | Full document body text]
+  Images and documents are saved straight into the user's workspace folder on their PC (not attached inline in chat). Keep your reply brief — the saved file paths are shown automatically.`
 
   const attList = Array.isArray(attachments) ? attachments : []
   const textAttachments = attList.filter((a) => a?.text).map((a) => `[Attached file: ${a.name}]\n${String(a.text).slice(0, 6000)}`).join('\n\n')
@@ -674,19 +664,25 @@ Special capabilities (output these exact tags on their own line ONLY when needed
   if (!res) throw lastErr || new Error('Meg could not reach any free model.')
 
   let raw = scrubIdentity(String(res?.content || '').trim())
-  const artifacts = []
-  const actions = []
-  const addedMemories = []
+  const imageNotices = []
 
   const extractTags = async () => {
-    const tagRe = /\[(REMEMBER|APP_ACTION|GENERATE_AUDIO|GENERATE_PDF|GENERATE_DOCX):\s*([^\]]+)\]/gi
+    const tagRe = /\[(REMEMBER|APP_ACTION|GENERATE_IMAGE|GENERATE_AUDIO|GENERATE_PDF|GENERATE_DOCX):\s*([^\]]+)\]/gi
     const matches = [...raw.matchAll(tagRe)]
     raw = raw.replace(tagRe, '').replace(/\n{3,}/g, '\n\n').trim()
 
     for (const m of matches) {
       const kind = m[1].toUpperCase()
       const payload = m[2].trim()
-      if (kind === 'REMEMBER') {
+      if (kind === 'GENERATE_IMAGE') {
+        try {
+          await makeImage(payload)
+        } catch (err) {
+          if (signal?.aborted || err?.name === 'AbortError') throw err
+          if (err instanceof ImageGenError) imageNotices.push(err.message)
+          else imageNotices.push(`Image generation failed: ${err?.message || err}`)
+        }
+      } else if (kind === 'REMEMBER') {
         addMegMemory(payload, 'auto')
         addedMemories.push(payload)
         onMemory?.(payload)
@@ -700,19 +696,25 @@ Special capabilities (output these exact tags on their own line ONLY when needed
       } else if (kind === 'GENERATE_PDF') {
         onGenerating?.({ kind: 'pdf', label: 'Generating PDF…' })
         const [title, ...rest] = payload.split('|')
-        const art = generatePdfArtifact({ title: title?.trim() || 'Document', content: rest.join('|').trim() || title })
-        artifacts.push(art); onArtifact?.(art)
+        const art = generatePdfArtifact({ title: title?.trim() || 'Document', content: rest.join('|').trim() || title, saveDir })
+        savedFiles.push(art)
       } else if (kind === 'GENERATE_DOCX') {
         onGenerating?.({ kind: 'docx', label: 'Generating DOCX…' })
         const [title, ...rest] = payload.split('|')
-        const art = generateDocxArtifact({ title: title?.trim() || 'Document', content: rest.join('|').trim() || title })
-        artifacts.push(art); onArtifact?.(art)
+        const art = generateDocxArtifact({ title: title?.trim() || 'Document', content: rest.join('|').trim() || title, saveDir })
+        savedFiles.push(art)
       }
     }
   }
 
   await extractTags()
+  if (savedFiles.length) {
+    const labels = { image: 'Image', pdf: 'PDF', docx: 'Word document' }
+    const list = savedFiles.map((a) => `- ${labels[a.kind] || 'File'}: \`${a.path}\``).join('\n')
+    raw = [raw, `Saved on your PC:\n${list}`].filter(Boolean).join('\n\n')
+  }
   if (!raw && artifacts.length) raw = `Created ${artifacts.map((a) => a.name).join(', ')}.`
+  if (imageNotices.length) raw = [raw, ...imageNotices].filter(Boolean).join('\n\n')
 
   const nextHistory = saveMegHistory([
     ...history,

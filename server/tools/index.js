@@ -1,8 +1,11 @@
-import { fsTools } from './fs.js'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fsTools, resolveInWorkspace, relPath } from './fs.js'
 import { projectTools } from './project.js'
 import { shellTools } from './shell.js'
 import { webTools } from './web.js'
 import { computerTools } from './computer.js'
+import { generateImage } from '../image-gen.js'
 import { truncate } from '../util.js'
 import { listIntegrations, connectedIntegrationSummary, runIntegrationAction, integrationActionRisk } from '../integrations.js'
 import {
@@ -77,7 +80,7 @@ export function createTools(browserManager) {
       properties: {
         todos: {
           type: 'array',
-          description: 'The full, ordered task list.',
+          description: 'The full, ordered task list: only the steps this request really needs (no fixed count, no generic filler), each naming the specific feature, file or behaviour.',
           items: {
             type: 'object',
             properties: {
@@ -108,6 +111,51 @@ export function createTools(browserManager) {
     },
   }
 
+  const generateImageTool = {
+    name: 'generate_image',
+    risk: 'write',
+    description:
+      'Create a real raster image with an AI image model and save it into the workspace on disk (JPEG/PNG/WebP, 1024×1024). Use this for EVERY image request — photos, portraits, illustrations, anime, logos, posters, wallpapers, icons, concept art. Pass a vivid prompt: subject, setting, lighting, camera/lens, art style, mood, colors. Optional path (workspace-relative, e.g. "public/hero.jpg") names the output file; folders are created. NEVER hand-write SVG, HTML canvas or ASCII art as a substitute, and never claim an image was created unless this tool succeeded. Use the exact path this tool returns in code and links (the extension always matches the real image bytes). Daily limit: 5 images per user.',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Detailed description of the image to create (subject, setting, lighting, style, mood).' },
+        path: { type: 'string', description: 'Optional workspace-relative file path to save to, e.g. "public/beautiful-girl.jpg". Directories are created.' },
+        overwrite: { type: 'boolean', description: 'Overwrite the file if it already exists (defaults to true when path is given).' },
+      },
+      required: ['prompt'],
+    },
+    async execute(args, ctx = {}) {
+      const prompt = String(args?.prompt ?? '').trim()
+      if (!prompt) throw new Error('Describe the image to generate in prompt.')
+      const workspace = ctx.workspace || ''
+      let saveDir = workspace
+      let fileName = ''
+      const overwrite = args?.overwrite !== false
+      if (workspace && args?.path) {
+        const abs = resolveInWorkspace(workspace, String(args.path))
+        saveDir = path.dirname(abs)
+        fileName = path.basename(abs)
+      }
+      const art = await generateImage({
+        prompt,
+        userId: ctx.userId || 'local',
+        config: ctx.config || {},
+        signal: ctx.signal,
+        saveDir,
+        fileName,
+        overwrite,
+      })
+      let bytes = 0
+      try { bytes = fs.statSync(art.path).size } catch {}
+      const rel = workspace ? relPath(workspace, art.path) : ''
+      return {
+        output: `Image saved to ${art.path}${rel && rel !== art.path ? ` (workspace: ${rel})` : ''} — ${art.model}${bytes ? `, ${bytes} bytes` : ''}.`,
+        meta: { image: true, path: art.path, relativePath: rel, model: art.model, route: art.route, bytes, prompt: art.prompt, preview: rel || art.name },
+      }
+    },
+  }
+
   const delegateTool = {
     name: 'delegate_task',
     risk: 'read',
@@ -125,6 +173,36 @@ export function createTools(browserManager) {
     async execute(args, ctx) {
       if (!ctx || typeof ctx.delegate !== 'function') throw new Error('Delegation is not available in this run.')
       return ctx.delegate({ agent: args.agent, task: args.task, context: args.context })
+    },
+  }
+
+  const spawnAgentsTool = {
+    name: 'spawn_agents',
+    risk: 'read',
+    description:
+      'Start sub-agents that work IN PARALLEL, each with its own tools, and get back their reports. Use it to go faster when a task splits into independent parts: e.g. one researcher looking up docs on the web while explorers find the relevant code in different areas, or reviewers checking separate files. Roles: research (web search + fetch + read workspace), explore (find code: read/search/list), review (read-only review with file:line findings), code (implements a focused change; it edits files only in Auto mode and only when it is the single coder, otherwise it returns exact edits for you to apply). Give each agent one self-contained task with everything it needs — sub-agents cannot see this conversation. Up to 6 agents per call. Do not use it for a single quick lookup you can do yourself.',
+    parameters: {
+      type: 'object',
+      properties: {
+        agents: {
+          type: 'array',
+          description: 'The sub-agents to run in parallel.',
+          items: {
+            type: 'object',
+            properties: {
+              role: { type: 'string', enum: ['research', 'explore', 'review', 'code'], description: 'What kind of worker this is.' },
+              task: { type: 'string', description: 'One focused, self-contained job with the exact goal and where to look.' },
+              context: { type: 'string', description: 'Facts, code or constraints the sub-agent needs (it cannot see the conversation).' },
+            },
+            required: ['role', 'task'],
+          },
+        },
+      },
+      required: ['agents'],
+    },
+    async execute(args, ctx) {
+      if (!ctx || typeof ctx.spawnAgents !== 'function') throw new Error('Sub-agents are not available in this run.')
+      return ctx.spawnAgents({ agents: args?.agents }, ctx)
     },
   }
 
@@ -282,7 +360,7 @@ export function createTools(browserManager) {
     },
   }
 
-  const all = [...fsTools, ...projectTools, ...shellTools, browserTool, ...webTools, ...computerTools, thinkTool, todoTool, delegateTool, integrationTool, automationTool]
+  const all = [...fsTools, ...projectTools, ...shellTools, browserTool, ...webTools, ...computerTools, thinkTool, todoTool, generateImageTool, delegateTool, spawnAgentsTool, integrationTool, automationTool]
   return new Map(all.map((t) => [t.name, t]))
 }
 

@@ -36,6 +36,7 @@ import { ARTIFACTS_DIR, MUGEN_HOME, REAL_HOME, saveArtifact, isScratchWorkspace,
 import {
   loadMegHistory, clearMegHistory, deleteMegMessage, loadMegMemory, addMegMemory, deleteMegMemory, clearMegMemory, runMegTurn,
 } from './meg.js'
+import { generateImage, getImageQuota, ImageGenError } from './image-gen.js'
 import { formatBytes, truncate } from './util.js'
 import { publicModes, DEFAULT_MODE } from './modes.js'
 import { listSkills, saveSkill, deleteSkill, importMarkdownSkills } from './skills.js'
@@ -1302,6 +1303,36 @@ app.get('/api/fs/file', asyncRoute(async (req, res) => {
   res.json({ path: rel, content: buf.toString('utf8'), size: stat.size, mtimeMs: stat.mtimeMs, lines: buf.toString('utf8').split(/\r?\n/).length })
 }))
 
+/**
+ * Serve a generated image for the chat's image card. Only image files inside
+ * the configured workspace or MUGEN's own home (scratch threads, artifacts).
+ */
+const IMAGE_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }
+app.get('/api/images/file', (req, res) => {
+  const raw = String(req.query.path || '')
+  if (!raw) { res.status(400).json({ error: 'path is required' }); return }
+  const abs = path.resolve(raw)
+  const mime = IMAGE_MIME[path.extname(abs).toLowerCase()]
+  if (!mime) { res.status(415).json({ error: 'Not an image file.' }); return }
+  const inside = (root) => {
+    if (!root) return false
+    const r = path.resolve(root)
+    const rel = path.relative(r, abs)
+    return rel && !rel.startsWith('..') && !path.isAbsolute(rel)
+  }
+  const cfg = loadConfig()
+  if (!inside(cfg.workspace) && !inside(MUGEN_HOME)) { res.status(403).json({ error: 'That file is outside the workspace.' }); return }
+  let real
+  try { real = fs.realpathSync(abs) } catch { res.status(404).json({ error: 'Image not found.' }); return }
+  if (real !== abs && !inside(cfg.workspace) && !inside(MUGEN_HOME)) { res.status(403).json({ error: 'That file is outside the workspace.' }); return }
+  const stat = fs.statSync(real)
+  if (!stat.isFile() || stat.size > 25_000_000) { res.status(404).json({ error: 'Image not found.' }); return }
+  res.setHeader('Content-Type', mime)
+  res.setHeader('Cache-Control', 'private, max-age=3600')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  fs.createReadStream(real).pipe(res)
+})
+
 app.put('/api/fs/file', asyncRoute(async (req, res) => {
   const cfg = loadConfig()
   const abs = resolveInWorkspace(cfg.workspace, String(req.body?.path || ''))
@@ -1773,6 +1804,42 @@ app.post('/api/terminal/abort', (req, res) => {
 
 /* ----------------------------------- Meg ---------------------------------- */
 
+/** Stable per-user id for the daily image quota (body → header → cookie → local). */
+function imageUserIdFrom(req) {
+  const candidates = [req.body?.userId, req.get('x-mugen-user'), req.query?.userId]
+  const cookie = String(req.headers.cookie || '').match(/(?:^|;\s*)mugen_uid=([^;]+)/)
+  if (cookie) {
+    try { candidates.push(decodeURIComponent(cookie[1])) } catch {}
+  }
+  for (const raw of candidates) {
+    const id = String(raw || '').trim()
+    if (/^[a-zA-Z0-9_-]{1,64}$/.test(id)) return id
+  }
+  return 'local'
+}
+
+app.get('/api/meg/image/quota', (req, res) => {
+  res.json({ ok: true, quota: getImageQuota({ userId: imageUserIdFrom(req) }) })
+})
+
+app.post('/api/meg/image', async (req, res) => {
+  const userId = imageUserIdFrom(req)
+  const prompt = String(req.body?.prompt || req.body?.message || '').trim()
+  try {
+    const artifact = await generateImage({ prompt, userId, config: loadConfig() })
+    res.json({ ok: true, artifact, quota: getImageQuota({ userId }) })
+  } catch (err) {
+    const status = err instanceof ImageGenError ? err.status : 500
+    if (status >= 500 && !(err instanceof ImageGenError)) console.error('[mugen image]', err)
+    res.status(status).json({
+      ok: false,
+      error: err?.message || String(err),
+      code: err?.code || 'IMAGE_GEN_FAILED',
+      quota: getImageQuota({ userId }),
+    })
+  }
+})
+
 app.get('/api/meg/state', (req, res) => {
   res.json({ history: loadMegHistory(), memories: loadMegMemory() })
 })
@@ -1822,6 +1889,7 @@ app.post('/api/meg/chat', async (req, res) => {
       mode: req.body?.mode || 'chat',
       think: Boolean(req.body?.think),
       voice: Boolean(req.body?.voice),
+      userId: imageUserIdFrom(req),
       attachments: Array.isArray(req.body?.attachments) ? req.body.attachments : [],
       onDelta: (text) => send({ type: 'delta', text }),
       onGenerating: (gen) => send({ type: 'generating', ...gen }),

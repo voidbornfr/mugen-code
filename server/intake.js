@@ -303,101 +303,54 @@ function questionsFor({ text, stack, mode }) {
   return qs.slice(0, 5)
 }
 
-function planFor({ text, mode, stack, platform }) {
-  const modeInfo = resolveMode(mode)
-  const subject = goalLine(text)
-  const ref = stack ? `the ${stack} app` : 'the repository'
-  const plans = {
-    build: [
-      `Read the files that own ${subject} and map the data flow around them.`,
-      `Decide the smallest change that delivers the behaviour without a new layer.`,
-      `Implement the change in ${ref}, wiring every entry point and state.`,
-      `Handle loading, empty, error and disabled states, not just the happy path.`,
-      `Run the build and the relevant tests; fix failures before moving on.`,
-      `Exercise the real flow on ${platform} and report what was verified.`,
-    ],
-    plan: [
-      `Inventory the files, interfaces and decisions ${subject} touches.`,
-      `State the constraints and the assumptions that could invalidate the plan.`,
-      `Compare the viable approaches with concrete trade-offs.`,
-      `Recommend one approach and justify it against the constraints.`,
-      `Write an ordered, file-level implementation plan with verification steps.`,
-      `List the open questions that need a decision before work starts.`,
-    ],
-    architect: [
-      `Map the current modules, boundaries and data flow relevant to ${subject}.`,
-      `Name the forces: scale, latency, consistency, deployment and team constraints.`,
-      `Draft two target architectures with explicit trade-offs.`,
-      `Choose one and define its interfaces, ownership and failure modes.`,
-      `Write the migration path in reversible steps.`,
-      `Record the decisions and the risks that remain.`,
-    ],
-    'bug-find': [
-      `Reproduce ${subject} with the smallest reliable input.`,
-      `Trace the failing value from entry point to symptom.`,
-      `Read the surrounding code and identify the violating invariant.`,
-      `Confirm the cause with a targeted probe, not a guess.`,
-      `Report severity, exact location, reproduction and suggested fix.`,
-      `Check sibling paths for the same defect.`,
-    ],
-    'code-review': [
-      `Read the diff and the files it touches, not just the changed lines.`,
-      `Check correctness, edge cases and failure handling first.`,
-      `Check authorization, input boundaries and secret handling.`,
-      `Check performance and resource use on the changed paths.`,
-      `Check naming, duplication and consistency with the codebase.`,
-      `Report blockers with file:line and a concrete fix, then non-blocking notes.`,
-    ],
-    performance: [
-      `Define the workload and capture a baseline for ${subject}.`,
-      `Locate the dominant cost with evidence from the code or a profile.`,
-      `Rank fixes by expected impact and risk.`,
-      `Apply the smallest high-impact fix.`,
-      `Re-measure with the same workload and report the delta.`,
-      `Guard the result with a test or a budget where practical.`,
-    ],
-    refactor: [
-      `Establish current behaviour with tests or a runnable check.`,
-      `Map every reference to the code being restructured.`,
-      `Move in small, compiling steps that preserve the public surface.`,
-      `Update imports, call sites and documentation in the same step.`,
-      `Run the checks after each step; revert a step that fails.`,
-      `Report the structural change and confirm behaviour is unchanged.`,
-    ],
-    'security-research': [
-      `Map the trust boundaries and entry points around ${subject}.`,
-      `Enumerate plausible weaknesses per boundary.`,
-      `Verify each candidate against the real code or a controlled local probe.`,
-      `Assess impact with a concrete attack path.`,
-      `Rank findings and give the smallest correct remediation for each.`,
-      `State what was out of scope and what remains unverified.`,
-    ],
-    research: [
-      `Restate the question and the decision it informs.`,
-      `Read the local code and docs that already answer part of it.`,
-      `Fetch primary external sources where the answer is not local.`,
-      `Separate sourced facts from inference.`,
-      `Synthesise a direct answer with evidence and links.`,
-      `List the remaining unknowns and how to resolve them.`,
-    ],
-    test: [
-      `Identify the real behaviours and failure modes behind ${subject}.`,
-      `Choose the cheapest level that can catch each failure.`,
-      `Write the failing tests first and confirm they fail for the right reason.`,
-      `Implement or fix until the tests pass.`,
-      `Run the full relevant suite and check for order dependence.`,
-      `Report what is now covered and what is still untested.`,
-    ],
-    docs: [
-      `Read the implementation and the existing docs for ${subject}.`,
-      `List the audience, the tasks and the questions the docs must answer.`,
-      `Update the smallest set of files; remove stale claims.`,
-      `Make every command and example runnable as written.`,
-      `Check links, names and version numbers.`,
-      `Report what changed and what is intentionally out of scope.`,
-    ],
+const STEP_VERBS = 'add|make|fix|create|build|remove|delete|update|change|let|lets|allow|show|display|save|store|use|write|test|deploy|move|rename|implement|refactor|replace|connect|send|support|include|handle|improve|optimi[sz]e|convert|migrate|set up|setup|install|style|redesign|clean up|check|verify|document|explain|find|review'
+const STEP_SPLIT = new RegExp(`\\s*(?:;|,\\s*then\\s+|\\s+and\\s+then\\s+|\\s+then\\s+|,?\\s+and\\s+(?=(?:also\\s+)?(?:${STEP_VERBS})\\b)|,\\s+(?=(?:also\\s+)?(?:${STEP_VERBS})\\b))\\s*`, 'i')
+
+function sentenceCase(text) {
+  let s = String(text || '').trim().replace(/^(also|then|and)\s+/i, '').replace(/[\s.;,]+$/, '')
+  s = s.replace(/^lets\b/i, 'Let')
+  return s ? s[0].toUpperCase() + s.slice(1) : ''
+}
+
+/** The concrete pieces of work the request itself names, in order. */
+export function requestSteps(text) {
+  const clean = String(text || '').replace(/```[\s\S]*?```/g, ' ').replace(/\r/g, '').trim()
+  if (!clean) return []
+  let chunks = clean.split(/\n+/).map((l) => l.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim()).filter(Boolean)
+  if (chunks.length === 1) chunks = chunks[0].split(/(?<=[.!?])\s+(?=[A-Z0-9])/)
+  const steps = []
+  for (const chunk of chunks) {
+    for (const piece of chunk.split(STEP_SPLIT)) {
+      const step = sentenceCase(piece)
+      if (step.length < 3 || /^(please|thanks|thank you|ok|okay)\b/i.test(step)) continue
+      steps.push(step.length > 160 ? `${step.slice(0, 157).trim()}...` : step)
+    }
   }
-  const steps = plans[modeInfo.id] || plans.build
+  return steps.slice(0, 10)
+}
+
+/** One closing step per mode: how this kind of work is checked or delivered. */
+const CLOSING_STEP = {
+  build: 'Run it and confirm the change works (build/tests if the project has them).',
+  refactor: 'Confirm behaviour is unchanged (build and existing tests).',
+  performance: 'Re-measure and report the before/after numbers.',
+  test: 'Run the tests and confirm they pass for the right reason.',
+  docs: 'Check every command and example in the updated docs is accurate.',
+  'bug-find': 'Report the root cause, exact location and the fix.',
+  'code-review': 'Read the diff and report issues with file:line and a concrete fix.',
+  'security-research': 'Report each finding with impact and the fix.',
+  research: 'Answer directly with the sources used.',
+  plan: 'Write the recommended plan with the files it touches.',
+  architect: 'Write the chosen design, its trade-offs and the migration steps.',
+}
+
+function planFor({ text, mode }) {
+  const modeInfo = resolveMode(mode)
+  const steps = requestSteps(text)
+  if (!steps.length) steps.push(sentenceCase(goalLine(text)))
+  const closing = CLOSING_STEP[modeInfo.id] || CLOSING_STEP.build
+  // A trivial one-line question needs no ceremony; everything else gets one check.
+  if (!(steps.length === 1 && isQuestion(text) && modeInfo.readOnly)) steps.push(closing)
   return steps
 }
 
@@ -450,7 +403,7 @@ export async function buildSmartIntake({ text, mode = 'build', config = null } =
       '{',
       '  "brief": "sharp, testable 1-2 sentence engineering brief",',
       '  "assumptions": ["1-3 concise assumptions"],',
-      '  "plan": ["3-6 concrete ordered action steps"],',
+      '  "plan": ["ordered steps: exactly as many as THIS request needs"],',
       '  "questions": [',
       '    {',
       '      "id": "short_snake_id",',
@@ -464,6 +417,7 @@ export async function buildSmartIntake({ text, mode = 'build', config = null } =
       '    }',
       '  ]',
       '}',
+      'Plan rules: write only the steps this specific request needs — 1-2 for a small change, more only for genuinely bigger work (max 10). Every step must name the actual feature, file or behaviour from the request. No generic filler such as "understand the codebase", "map the data flow", "handle edge cases" or "write tests" unless the request really calls for it. Never pad to a fixed count.',
       'Include 2-4 genuinely helpful questions tailored to the request. Keep everything crisp.',
     ].join('\n')
     const res = await streamChat({
@@ -484,7 +438,7 @@ export async function buildSmartIntake({ text, mode = 'build', config = null } =
     const parsed = JSON.parse(rawText.slice(firstBrace, lastBrace + 1))
     if (!parsed || typeof parsed !== 'object') return fallback
     const plan = Array.isArray(parsed.plan) && parsed.plan.length
-      ? parsed.plan.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 8)
+      ? parsed.plan.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 10)
       : fallback.plan
     const assumptions = Array.isArray(parsed.assumptions) && parsed.assumptions.length
       ? parsed.assumptions.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 4)

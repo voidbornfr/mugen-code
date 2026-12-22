@@ -1,6 +1,6 @@
 {
   "name": "mugen-code",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "private": true,
   "type": "module",
   "description": "MUGEN — an unbounded, local-first coding agent with a monochrome workbench.",

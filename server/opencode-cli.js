@@ -422,7 +422,8 @@ const TOOL_MAP = {
   websearch: { name: 'web_search', args: (i) => ({ query: i.query || '' }) },
   todowrite: { name: 'todo_write', args: (i) => ({ todos: i.todos || [] }) },
   todo: { name: 'todo_write', args: (i) => ({ todos: i.todos || [] }) },
-  task: { name: 'think', args: (i) => ({ thought: i.description || i.prompt || '' }) },
+  // OpenCode's own sub-agent tool: shown as a sub-agent card.
+  task: { name: 'spawn_agents', args: (i) => ({ agents: [{ role: String(i.subagent_type || 'explore'), task: i.description || i.prompt || '' }] }) },
 }
 
 function mapTool(tool, input) {
