@@ -1,6 +1,51 @@
 {
   "releases": [
     {
+      "version": "2.0.3",
+      "date": "2026-12-24",
+      "title": "MUGEN 2.0.3",
+      "tagline": "Liquid Metal UI, NextUI sub-agents with custom avatars, Antigravity Files explorer, fixed music API, and faster replies.",
+      "image": "/whats-new/v2-banner.png",
+      "changes": [
+        {
+          "type": "new",
+          "title": "Liquid Metal UI & chrome MUGEN logo",
+          "detail": "Animated liquid-chrome borders on the New thread button, composer, and send button, paired with the new chrome MUGEN hero wordmark and message-bar-only snowfall."
+        },
+        {
+          "type": "new",
+          "title": "NextUI sub-agents with chibi avatars",
+          "detail": "Unified sub-agent card with 6 transparent chibi avatars (Kuro, Sora, Ren, Aoi, Kai, Mina), live spinning status rings, shimmering active steps, ticking timers, and 1:1 Overview sidebar sync."
+        },
+        {
+          "type": "new",
+          "title": "Antigravity-style Overview & Files explorer",
+          "detail": "Clean Overview panel with live Background Tasks (expandable command output), colorful SVG file/folder icons, smooth chat scrolling, and a vertical jump-dots rail."
+        },
+        {
+          "type": "improved",
+          "title": "Faster replies & lower RAM usage",
+          "detail": "Non-workspace chats skip tool/CLI scanning on every turn, WebGL shaders use capped low-power buffers, and the bundle is code-split for quicker startup."
+        },
+        {
+          "type": "improved",
+          "title": "Upgraded image generation & model icons",
+          "detail": "Richer image-generation animation with Open/Save actions, inline animation for logo/website image builds, and bespoke dark-glass icons for every MUGEN model."
+        },
+        {
+          "type": "fixed",
+          "title": "Music API & media speed",
+          "detail": "Switched JioSaavn to direct API endpoints so music plays reliably again, added a minimize-to-orb button on the mini player, and cached Movies/Series/Anime for instant switching."
+        },
+        {
+          "type": "fixed",
+          "title": "Auto Hinglish mic & send cleanup",
+          "detail": "The mic now defaults to en-IN for seamless English/Hinglish recognition and stops cleanly when you press Send."
+        }
+      ],
+      "more": "Installed copies update automatically from GitHub."
+    },
+    {
       "version": "2.0.1",
       "date": "2026-12-19",
       "title": "MUGEN 2.0.1",
