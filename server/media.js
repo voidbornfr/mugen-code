@@ -31,7 +31,7 @@ const VIDRIFT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 const VIDRIFT_FIRST_PARTY = 'https://vidrift.in/'
 
 const cache = new Map()
-const CACHE_TTL_MS = 5 * 60_000
+const CACHE_TTL_MS = 30 * 60_000
 
 function cacheGet(key) {
   const hit = cache.get(key)
@@ -46,11 +46,10 @@ function cacheSet(key, value) {
   return value
 }
 
-async function fetchJson(url, opts = {}, timeoutMs = 12000) {
+async function fetchJson(url, opts = {}, timeoutMs = 7000) {
   let lastErr = null
-  // Media APIs occasionally reset desktop TLS connections; retry a few times
-  // with a short backoff so live-search typing stays reliable.
-  for (let attempt = 0; attempt < 5; attempt++) {
+  // Fast bounded retries so live search and tab switching never stall.
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const res = await fetch(url, {
         ...opts,
@@ -67,7 +66,7 @@ async function fetchJson(url, opts = {}, timeoutMs = 12000) {
       return await res.json()
     } catch (err) {
       lastErr = err
-      if (attempt < 4) await new Promise((r) => setTimeout(r, 250 * (2 ** attempt)))
+      if (attempt < 2) await new Promise((r) => setTimeout(r, 180 * (attempt + 1)))
     }
   }
   throw lastErr
@@ -135,12 +134,100 @@ async function saavnGet(path) {
   throw lastErr || new Error('JioSaavn API unreachable')
 }
 
+async function resolveSaavnAudioUrl(encryptedUrl) {
+  const enc = String(encryptedUrl || '').trim()
+  if (!enc) return ''
+  const cacheKey = `music:auth:${enc}`
+  const hit = cacheGet(cacheKey)
+  if (hit) return hit
+  try {
+    const u = `${SAAVN_RECO}?__call=song.generateAuthToken&url=${encodeURIComponent(enc)}&bitrate=128&api_version=4&_format=json&ctx=web6dot0&_marker=0`
+    const json = await fetchJson(u, { headers: { referer: 'https://www.jiosaavn.com/' } }, 8000)
+    const authUrl = String(json?.auth_url || '').trim()
+    if (!authUrl) return ''
+    // Convert signed web.saavncdn.com URL to direct aac.saavncdn.com MP4 so
+    // links stay playable after cache reuse and stream cleanly with range requests.
+    let playable = authUrl
+    try {
+      const parsed = new URL(authUrl)
+      if (parsed.hostname === 'web.saavncdn.com') {
+        parsed.hostname = 'aac.saavncdn.com'
+        parsed.search = ''
+        playable = parsed.toString()
+      }
+    } catch { /* keep authUrl */ }
+    return cacheSet(cacheKey, playable)
+  } catch {
+    return ''
+  }
+}
+
+function normalizeSaavnDirectSong(raw, url) {
+  if (!raw || typeof raw !== 'object') return null
+  const id = String(raw.id || raw.songid || '').trim()
+  if (!id || !url) return null
+  const more = raw.more_info && typeof raw.more_info === 'object' ? raw.more_info : {}
+  const artistList = Array.isArray(more.artistMap?.primary_artists)
+    ? more.artistMap.primary_artists.map((a) => a?.name).filter(Boolean).join(', ')
+    : ''
+  const artists = artistList || String(more.music || raw.subtitle || raw.primary_artists || raw.singers || 'Unknown artist')
+  const rawImg = String(raw.image || '')
+  const image = rawImg.replace(/-(50x50|150x150)\./, '-500x500.')
+  return {
+    id,
+    name: decodeEntities(raw.title || raw.song || raw.name || 'Unknown track'),
+    artists: decodeEntities(artists),
+    album: decodeEntities(String(more.album || raw.album || '')),
+    year: String(raw.year || ''),
+    duration: Number(more.duration || raw.duration) || 0,
+    language: String(raw.language || ''),
+    image,
+    url,
+    permaUrl: String(raw.perma_url || ''),
+  }
+}
+
+async function resolveSaavnDirectRows(rows) {
+  const list = (Array.isArray(rows) ? rows : [])
+    .filter((r) => r && (r.id || r.songid) && (r.more_info?.encrypted_media_url || r.encrypted_media_url))
+    .slice(0, 20)
+  const resolved = await Promise.all(
+    list.map(async (r) => {
+      const enc = r.more_info?.encrypted_media_url || r.encrypted_media_url
+      const url = await resolveSaavnAudioUrl(enc)
+      return normalizeSaavnDirectSong(r, url)
+    }),
+  )
+  return dedupeSongs(resolved.filter(Boolean))
+}
+
+async function saavnDirectSearch(query, limit = 16) {
+  const url = `${SAAVN_RECO}?__call=search.getResults&q=${encodeURIComponent(query)}&n=${limit}&_format=json&_marker=0&api_version=4&ctx=web6dot0`
+  const json = await fetchJson(url, { headers: { referer: 'https://www.jiosaavn.com/' } }, 10000)
+  const rows = Array.isArray(json?.results) ? json.results : []
+  return resolveSaavnDirectRows(rows)
+}
+
+async function saavnDirectSongsByIds(ids) {
+  if (!ids.length) return []
+  const url = `${SAAVN_RECO}?__call=song.getDetails&pids=${encodeURIComponent(ids.join(','))}&_format=json&_marker=0&api_version=4&ctx=web6dot0`
+  const json = await fetchJson(url, { headers: { referer: 'https://www.jiosaavn.com/' } }, 10000)
+  const rows = Array.isArray(json?.songs)
+    ? json.songs
+    : Object.values(json || {}).filter((v) => v && typeof v === 'object' && v.id)
+  return resolveSaavnDirectRows(rows)
+}
+
 export async function searchMusic(query) {
   const q = String(query || '').trim().slice(0, 120)
   if (!q) return []
   const key = `music:search:${q.toLowerCase()}`
   const hit = cacheGet(key)
   if (hit) return hit
+  try {
+    const direct = await saavnDirectSearch(q, 18)
+    if (direct.length) return cacheSet(key, direct)
+  } catch { /* fall through to legacy wrappers */ }
   const json = await saavnGet(`/search/songs?query=${encodeURIComponent(q)}&limit=24`)
   const rows = Array.isArray(json?.data?.results) ? json.data.results : Array.isArray(json?.data) ? json.data : []
   const songs = dedupeSongs(rows.map(normalizeSaavnSong).filter((s) => s && s.url))
@@ -149,6 +236,10 @@ export async function searchMusic(query) {
 
 async function saavnSongsByIds(ids) {
   if (!ids.length) return []
+  try {
+    const direct = await saavnDirectSongsByIds(ids)
+    if (direct.length) return direct
+  } catch { /* fall through to legacy wrappers */ }
   const json = await saavnGet(`/songs?id=${encodeURIComponent(ids.join(','))}`)
   const rows = Array.isArray(json?.data) ? json.data : json?.data ? [json.data] : []
   return rows.map(normalizeSaavnSong).filter((s) => s && s.url)
@@ -181,27 +272,33 @@ export async function musicTrending() {
   if (hit) return hit
   let songs = []
   try {
-    const mod = await saavnGet('/modules?language=english,hindi')
-    const trending = Array.isArray(mod?.data?.trending?.songs) ? mod.data.trending.songs : []
-    const ids = trending.map((s) => String(s?.id || '')).filter(Boolean).slice(0, 16)
-    if (ids.length) {
-      try { songs = await saavnSongsByIds(ids) } catch { songs = [] }
-    }
-    if (!songs.length) {
-      const chart = Array.isArray(mod?.data?.charts) ? mod.data.charts[0] : null
-      if (chart?.id) {
-        try {
-          const playlist = await saavnGet(`/playlists?id=${encodeURIComponent(String(chart.id))}`)
-          const rows = Array.isArray(playlist?.data?.songs) ? playlist.data.songs : []
-          songs = rows.map(normalizeSaavnSong).filter((s) => s && s.url)
-        } catch { songs = [] }
-      }
-    }
-  } catch { /* fall through to search-based suggestion */ }
+    songs = await saavnDirectSearch('top hits 2025', 16)
+  } catch { /* fall through */ }
   if (!songs.length) {
-    try { songs = await searchMusic('top hits') } catch { songs = [] }
+    try {
+      const mod = await saavnGet('/modules?language=english,hindi')
+      const trending = Array.isArray(mod?.data?.trending?.songs) ? mod.data.trending.songs : []
+      const ids = trending.map((s) => String(s?.id || '')).filter(Boolean).slice(0, 16)
+      if (ids.length) {
+        try { songs = await saavnSongsByIds(ids) } catch { songs = [] }
+      }
+      if (!songs.length) {
+        const chart = Array.isArray(mod?.data?.charts) ? mod.data.charts[0] : null
+        if (chart?.id) {
+          try {
+            const playlist = await saavnGet(`/playlists?id=${encodeURIComponent(String(chart.id))}`)
+            const rows = Array.isArray(playlist?.data?.songs) ? playlist.data.songs : []
+            songs = rows.map(normalizeSaavnSong).filter((s) => s && s.url)
+          } catch { songs = [] }
+        }
+      }
+    } catch { /* fall through to search-based suggestion */ }
   }
-  return cacheSet(key, dedupeSongs(songs).slice(0, 24))
+  if (!songs.length) {
+    try { songs = await searchMusic('popular songs') } catch { songs = [] }
+  }
+  const out = dedupeSongs(songs).slice(0, 24)
+  return out.length ? cacheSet(key, out) : out
 }
 
 export async function musicSuggestions(id) {
@@ -272,7 +369,11 @@ export async function proxyAudio(rawUrl, req, res) {
     res.status(400).json({ error: 'That audio host is not allowed.' })
     return
   }
-  const headers = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) MUGEN/1.0' }
+  const headers = {
+    'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    referer: 'https://www.jiosaavn.com/',
+    origin: 'https://www.jiosaavn.com',
+  }
   if (req.headers.range) headers.range = String(req.headers.range)
   const ac = new AbortController()
   const onClose = () => { try { ac.abort() } catch {} }

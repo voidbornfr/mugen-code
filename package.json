@@ -1,6 +1,6 @@
 {
   "name": "mugen-code",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "private": true,
   "type": "module",
   "description": "MUGEN — an unbounded, local-first coding agent with a monochrome workbench.",
@@ -27,6 +27,7 @@
     "@fontsource-variable/inter": "^5.2.5",
     "@fontsource-variable/jetbrains-mono": "^5.2.5",
     "@fontsource/instrument-serif": "^5.2.5",
+    "@paper-design/shaders": "^0.0.84",
     "diff": "^8.0.2",
     "express": "^5.1.0",
     "highlight.js": "^11.11.1",

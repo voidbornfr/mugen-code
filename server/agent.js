@@ -4,7 +4,7 @@ import { createTools, toOpenAITools } from './tools/index.js'
 import { resolveInWorkspace } from './tools/fs.js'
 import { streamChat, isDeadRoute, noteRouteOutcome } from './provider.js'
 import { exitRotationEnabled } from './exit-ip.js'
-import { buildSystemPrompt, buildConversationalPrompt, isConversationalTurn, maybeCompact, estimateTokens } from './prompt.js'
+import { buildSystemPrompt, buildConversationalPrompt, isConversationalTurn, hasWorkspaceIntent, maybeCompact, estimateTokens } from './prompt.js'
 import { getSession, saveSession, repairSession, toModelMessages, newId } from './sessions.js'
 import { truncate } from './util.js'
 import { PROVIDERS } from './config.js'
@@ -208,9 +208,12 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
     }
     if (!userText) throw httpError(400, 'Message is empty.')
     if (userText.length > 100_000) throw httpError(400, 'Message is too long (max 100,000 characters).')
-    // Greetings/thanks/small talk are answered conversationally without tools
-    // or project context, whatever the workspace or saved run mode is.
-    if (!resume && isConversationalTurn(userText)) cfg.conversational = true
+    // Greetings, small talk, and pure non-workspace chat turns are answered
+    // directly with zero tools and zero workspace/CLI scanning — on any turn,
+    // not just the first message of a thread.
+    if (!resume && (isConversationalTurn(userText) || !hasWorkspaceIntent(userText))) {
+      cfg.conversational = true
+    }
     const problem = preflight(cfg)
     if (problem) throw httpError(400, problem)
 
@@ -449,7 +452,7 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
       `You are MUGEN (無限), a local-first coding workbench, with workspace "${cfg.workspace}". Never refer to yourself as DeepCode or OpenCode. Discord: https://discord.gg/2g4jgZj8sh.`,
       cfg.instantReply
         ? 'Instant reply mode: answer directly and concisely right away. Do not run tools or inspect files unless the user explicitly asks you to read, edit, or run something.'
-        : 'Work autonomously: inspect the project, make the requested changes directly on disk, run the relevant build/tests to verify, fix failures. Do not start your reply with a summary or a plan recap; do the work first. Only at the very end, after all tool work is done, give a concise summary of what changed, the files created or modified, and how it was verified.',
+        : 'Work like a sharp senior engineer: act directly without fluff or long preambles. Never scan the workspace unless the request requires it. Read only the target files, batch independent calls in parallel, make surgical edits (do not refactor unrelated code), find and fix real root causes, and verify with the actual build/tests/live request. When a task has 2+ independent parts (e.g. research + design + build + review, or multiple files/areas), automatically delegate them in parallel to subagents with distinct short names and clear self-contained tasks to deliver the best output faster. Do not spawn subagents for greetings or tiny single-step tasks. At the very end only, give a short scannable summary: what changed (file paths), what passed verification, and anything left open. Match the user\'s language.',
       `Images: never use the built-in generate_image tool or any image model (muse-image, seedream, grok-imagine, gpt-image...) — they are not available here and fail with "Invalid credential". To create a real image file, run this shell command (free, no key needed): node "${IMAGE_CLI_PATH}" --out "<path inside the workspace, e.g. public/hero.png>" "<detailed image description>". It prints the saved path; use that exact path. Never hand-write SVG, canvas or ASCII art as a substitute.`,
       modeLine,
       modePrompt(cfg.agentMode),
@@ -748,13 +751,23 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
   }
   const SUB_AGENT_MAX_STEPS = 14
   const SUB_AGENT_MAX = 6
+  const SUB_AGENT_ROSTER = [
+    { name: 'Kuro', color: '#7dd3fc' },
+    { name: 'Sora', color: '#a78bfa' },
+    { name: 'Ren', color: '#6ee7b7' },
+    { name: 'Aoi', color: '#f9a8d4' },
+    { name: 'Kai', color: '#fcd34d' },
+    { name: 'Mina', color: '#c4b5fd' },
+  ]
 
   async function runSubAgents(run, session, cfg, request, ctx) {
     const signal = ctx?.signal || run.abortController.signal
     const list = Array.isArray(request?.agents) ? request.agents : []
     const specs = list
-      .map((a) => ({
+      .map((a, i) => ({
         role: SUB_AGENT_ROLES[String(a?.role || '').toLowerCase()] ? String(a.role).toLowerCase() : 'explore',
+        name: String(a?.name || '').trim() || SUB_AGENT_ROSTER[i % SUB_AGENT_ROSTER.length].name,
+        color: SUB_AGENT_ROSTER[i % SUB_AGENT_ROSTER.length].color,
         task: String(a?.task || '').trim().slice(0, 8000),
         context: String(a?.context || '').trim().slice(0, 12000),
       }))
@@ -768,10 +781,11 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
     const progress = (line) => {
       if (ctx?.emitEvent && ctx?.toolCallId) ctx.emitEvent({ type: 'tool_output', id: ctx.toolCallId, chunk: `${line}\n` })
     }
+    const cleanField = (s, max = 140) => truncate(String(s || '').replace(/[\r\n|]+/g, ' ').trim(), max)
 
     const runOne = async (spec, index) => {
       const role = SUB_AGENT_ROLES[spec.role]
-      const tag = `${role.label} ${index + 1}`
+      const tag = `${spec.name} (${role.label})`
       const allowWrite = spec.role === 'code' && canWrite && writers === 1
       const names = [...role.tools, ...(allowWrite ? role.writeTools : []), ...(allowWrite ? role.execTools : [])]
       const toolMap = new Map(names.map((n) => [n, tools.get(n)]).filter(([, t]) => t))
@@ -779,18 +793,19 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
         : allowWrite ? 'You may edit files directly.'
           : 'You cannot write files in this run. Do the investigation, then return the exact edits (file path + full replacement code or a unified diff) for the primary agent to apply.'
       const system = [
-        `You are a MUGEN sub-agent (${role.label}) started by the primary agent to do one focused job in parallel with other sub-agents.`,
+        `You are ${spec.name}, a MUGEN sub-agent (${role.label}) started by the primary agent to do one focused job in parallel with other sub-agents.`,
         `Workspace: ${cfg.workspace}.`,
         role.brief,
         writeNote,
-        'Work fast: use only the tool calls the job needs. When done, reply with a compact report (findings first, then evidence such as paths, lines or URLs). No preamble, no questions back — if something is missing, say what and continue with what you can.',
+        'Work fast: batch independent tool calls and use only what the job needs. When done, reply with a compact report (findings first, then evidence such as paths, lines or URLs). No preamble, no questions back — if something is missing, say what and continue with what you can.',
       ].filter(Boolean).join('\n\n')
       const messages = [
         { role: 'system', content: system },
         { role: 'user', content: spec.context ? `${spec.task}\n\n## Context from the primary agent\n${spec.context}` : spec.task },
       ]
       const started = Date.now()
-      progress(`▶ ${tag}: ${truncate(spec.task.replace(/\s+/g, ' '), 140)}`)
+      const actions = []
+      progress(`@@SA|start|${index}|${cleanField(spec.name, 24)}|${spec.role}|${role.label}|${cleanField(spec.task, 160)}`)
       let report = ''
       for (let step = 1; step <= SUB_AGENT_MAX_STEPS; step++) {
         if (signal.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' })
@@ -825,7 +840,9 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
             const decision = await gateTool(run, tool, args)
             if (!decision.allowed) output = `Error: ${decision.reason}`
             else {
-              progress(`  ${tag} · ${tc.function.name} ${truncate(String(args.path || args.query || args.url || args.pattern || args.command || ''), 90)}`)
+              const target = cleanField(args.path || args.query || args.url || args.pattern || args.command || '', 90)
+              actions.push(`${tc.function.name}${target ? ` ${target}` : ''}`)
+              progress(`@@SA|act|${index}|${tc.function.name}|${target}`)
               try {
                 const r = await tool.execute(args, {
                   workspace: cfg.workspace, config: cfg, session, run, signal, toolCallId: tc.id,
@@ -841,23 +858,40 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
         }
       }
       const secs = ((Date.now() - started) / 1000).toFixed(1)
-      progress(`✓ ${tag} finished in ${secs}s`)
-      return { tag, role: spec.role, task: spec.task, report: report || '(no report)' }
+      progress(`@@SA|done|${index}|${secs}|1|${cleanField(report || 'Completed', 140)}`)
+      return { tag, name: spec.name, role: spec.role, task: spec.task, secs, actions: actions.slice(-8), report: report || '(no report)' }
     }
 
-    progress(`Starting ${specs.length} sub-agent${specs.length === 1 ? '' : 's'} in parallel…`)
     const results = await Promise.allSettled(specs.map((spec, i) => runOne(spec, i)))
     if (signal.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' })
     const sections = results.map((r, i) => {
-      const label = `${SUB_AGENT_ROLES[specs[i].role].label} ${i + 1}`
-      return r.status === 'fulfilled'
-        ? `## ${label} — ${truncate(specs[i].task.replace(/\s+/g, ' '), 120)}\n${truncate(r.value.report, 9000)}`
-        : `## ${label} — failed\n${r.reason?.message || String(r.reason)}`
+      const s = specs[i]
+      const label = `${s.name} (${SUB_AGENT_ROLES[s.role].label})`
+      if (r.status === 'fulfilled') {
+        return `## ${label} — ${truncate(s.task.replace(/\s+/g, ' '), 120)}\n${truncate(r.value.report, 9000)}`
+      }
+      progress(`@@SA|done|${i}|0|0|${cleanField(r.reason?.message || 'Failed', 120)}`)
+      return `## ${label} — failed\n${r.reason?.message || String(r.reason)}`
     })
     const okCount = results.filter((r) => r.status === 'fulfilled').length
     return {
       output: `Sub-agent reports (${okCount}/${specs.length} finished):\n\n${sections.join('\n\n')}`,
-      meta: { subAgents: specs.map((s, i) => ({ role: s.role, task: truncate(s.task, 200), ok: results[i].status === 'fulfilled' })) },
+      meta: {
+        subAgents: specs.map((s, i) => {
+          const r = results[i]
+          return {
+            name: s.name,
+            color: s.color,
+            role: s.role,
+            roleLabel: SUB_AGENT_ROLES[s.role].label,
+            task: truncate(s.task, 200),
+            ok: r.status === 'fulfilled',
+            secs: r.status === 'fulfilled' ? r.value.secs : '0',
+            actions: r.status === 'fulfilled' ? r.value.actions : [],
+            summary: r.status === 'fulfilled' ? cleanField(r.value.report, 160) : cleanField(r.reason?.message || 'Failed', 120),
+          }
+        }),
+      },
     }
   }
 
@@ -1099,7 +1133,7 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
         const mcpTools = (cfg.instantReply || cfg.conversational) ? new Map() : buildMcpToolsMap(cfg.workspace)
         const latestUser = [...session.messages].reverse().find((m) => m.role === 'user')?.content || ''
         const userStr = String(latestUser)
-        const needsTools = !cfg.conversational && (!cfg.instantReply || /\b(file|files|read|write|edit|patch|run|command|cmd|test|build|git|browse|search|screenshot|click|open|create|fix|code|folder|dir|html|page|app|script)\b/i.test(userStr))
+        const needsTools = !cfg.conversational && (hasWorkspaceIntent(userStr) || (cfg.instantReply ? false : session.messages.some((m) => m.role === 'tool')))
         let baseTools = tools
         if (cfg.instantReply && !cfg.conversational && needsTools) {
           const keep = new Set(['read_file', 'write_file', 'edit_file', 'list_dir', 'run_command'])
@@ -1275,15 +1309,24 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
                     })
                   },
                 }
-                try {
-                  const r = await tool.execute(args, ctx)
-                  output = typeof r === 'string' ? r : String(r?.output ?? '')
-                  meta = (r && typeof r === 'object' && r.meta) || {}
-                  ok = meta.ok !== false && !r?.isError
-                  if (meta.ok === undefined) ok = true
-                } catch (err) {
-                  ok = false
-                  output = `Error: ${err?.message || String(err)}`
+                if (name === 'project_index' && (!args.mode || args.mode === 'summary') && run.projectIndexCache) {
+                  output = run.projectIndexCache
+                  meta = { cached: true, ok: true }
+                  ok = true
+                } else {
+                  try {
+                    const r = await tool.execute(args, ctx)
+                    output = typeof r === 'string' ? r : String(r?.output ?? '')
+                    meta = (r && typeof r === 'object' && r.meta) || {}
+                    ok = meta.ok !== false && !r?.isError
+                    if (meta.ok === undefined) ok = true
+                    if (name === 'project_index' && (!args.mode || args.mode === 'summary') && ok && output) {
+                      run.projectIndexCache = output
+                    }
+                  } catch (err) {
+                    ok = false
+                    output = `Error: ${err?.message || String(err)}`
+                  }
                 }
               }
             }
