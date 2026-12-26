@@ -59,6 +59,8 @@ import {
 } from './project-apps.js'
 import { getUpdateStatus, checkForUpdate, applyUpdate, startAutoUpdateLoop } from './updater.js'
 import { sendDesktopNotification } from './notify.js'
+import { localGuard } from './local-guard.js'
+import { createLink, createLinkActions } from './link.js'
 import { synthesizeSpeech, transcribeSpeech, listSpeechVoices } from './speech.js'
 import { streamNeural, detectTextLang } from './edge-tts.js'
 import { loadVoiceSettings, saveVoiceSettings, publicVoiceSettings, listElevenVoices, streamEleven } from './eleven-tts.js'
@@ -85,6 +87,9 @@ app.disable('x-powered-by')
 // Raw streaming relay for OpenCode CLI inference traffic. Mounted before the
 // JSON body parser so request bodies and SSE responses pass through untouched.
 app.use(CF_RELAY_PREFIX, (req, res) => handleCloudflareRelay(req, res, { config: loadConfig() }))
+
+// Only MUGEN's own window and local programs may use everything below.
+app.use(localGuard({ boundHost: HOST, allowedHosts: String(process.env.MUGEN_ALLOWED_HOSTS || '').split(',') }))
 
 // Appearance background media upload. Mounted before the global JSON parser so
 // image/video data URLs can be larger than a normal API request.
@@ -149,6 +154,26 @@ browserManager.setOnState((state) => {
 // never keeps a shutting-down server alive.
 configureAutomations({ runtime, getConfig: loadConfig })
 startAutomationScheduler()
+
+// Phone and web access: off until the person turns it on in Settings.
+const link = createLink({
+  actions: createLinkActions({
+    runtime, getConfig: loadConfig, listSessions, getSession, createSession, saveSession, version: VERSION,
+    isScratch: isScratchWorkspace, scratchDir: threadScratchDir,
+    onChange: (sessionId) => {
+      for (const client of stateClients) {
+        try { client.write(`data: ${JSON.stringify({ type: 'sessions_changed', sessionId })}\n\n`) } catch {}
+      }
+    },
+  }),
+  onLinked: (name) => sendDesktopNotification({ title: 'New device linked', body: `${name} can now use MUGEN on this computer. Remove it in Settings, Phone & web.` }),
+})
+
+app.get('/api/link', (req, res) => { res.json(link.status()) })
+app.post('/api/link', (req, res) => { res.json(link.setOn(req.body?.on === true)) })
+app.post('/api/link/pair', asyncRoute(async (req, res) => { res.json(await link.pair()) }))
+app.delete('/api/link/pair', (req, res) => { res.json(link.cancelPair()) })
+app.delete('/api/link/devices/:id', (req, res) => { res.json(link.remove(req.params.id)) })
 
 app.get('/api/state/stream', (req, res) => {
   res.writeHead(200, {
@@ -513,6 +538,12 @@ for (const shell of ['embed', 'embed2']) {
   const base = `/api/media/vidrift/${shell}`
   const sendEmbed = (subpath) => asyncRoute(async (req, res) => {
     const html = await vidriftEmbedPage(subpath(req))
+    // The player runs third-party code from this address: it may reach the
+    // media proxy and the internet, never the rest of MUGEN's API.
+    res.setHeader('Content-Security-Policy', [
+      `connect-src ${requestOrigin(req)}/api/media/vidrift/ https: data: blob:`,
+      'frame-src https: data: blob:', 'worker-src blob: data:', "form-action 'none'",
+    ].join('; '))
     res.setHeader('Content-Type', 'text/html; charset=utf-8')
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -528,6 +559,8 @@ app.all('/api/media/vidrift/fetch', asyncRoute(async (req, res) => {
   const result = await vidriftProxyFetch(req.query.url, req.headers.range)
   res.status(result.status || 200)
   for (const [name, value] of Object.entries(result.headers || {})) res.setHeader(name, value)
+  // Proxied content is data for the player and must never run as a page here.
+  res.setHeader('Content-Security-Policy', 'sandbox')
   if (result.text !== undefined) { res.send(result.text); return }
   if (result.body) {
     const stream = Readable.fromWeb(result.body)
@@ -1992,6 +2025,7 @@ const server = app.listen(PORT, HOST, () => {
   discordRpc.configure({ enabled: initCfg.discordRpc !== false, clientId: initCfg.discordClientId })
   updateDiscordPresence(initCfg)
   startAutoUpdateLoop()
+  link.start()
   console.log(`\n  MUGEN · unbounded coding agent`)
   console.log(`  ─────────────────────────────────────────────`)
   console.log(`  Local:    http://${shown}:${PORT}`)
@@ -2013,6 +2047,7 @@ server.on('error', (err) => {
 })
 
 async function shutdown() {
+  link.stop()
   stopAutomationScheduler()
   stopAllProjectApps()
   try { fsWatcher?.close() } catch {}

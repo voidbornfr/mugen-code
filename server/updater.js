@@ -4,13 +4,17 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { MUGEN_HOME, ensureHome } from './paths.js'
+import { checkPackage } from './update-check.js'
+import { installPackage, tryStartServer } from './update-install.js'
 
 /**
  * Self-updater for the MUGEN source checkout.
  *
  * It checks the public GitHub repository (latest commit on the default branch
- * and the latest release, if any), downloads the branch tarball, extracts it
- * over the project folder, then runs `npm install` and `npm run build`.
+ * and the latest release, if any), downloads exactly that commit, checks the
+ * package (update-check.js), copies it over the project folder, runs
+ * `npm install` and `npm run build`, and starts the new version once on a
+ * spare port. If any step fails the previous version is put back.
  * User state lives in MUGEN_HOME and is never touched. The running Node process
  * keeps its loaded server modules, so a server restart is reported when needed.
  *
@@ -24,8 +28,6 @@ export const GITHUB_REPO = 'voidbornfr/mugen-code'
 export const GITHUB_URL = `https://github.com/${GITHUB_REPO}`
 
 const STATE_FILE = path.join(MUGEN_HOME, 'update-state.json')
-const SKIP_DIRS = new Set(['.git', 'node_modules', '.freebuff', 'dist', 'target'])
-const SKIP_ROOT_FILES = new Set(['.env', '.env.local'])
 
 const status = {
   state: 'idle', // idle | checking | downloading | extracting | installing | building | done | error
@@ -266,26 +268,9 @@ function runCommand(cmd, args, { cwd = ROOT, timeoutMs = 10 * 60 * 1000, shell =
   })
 }
 
-function copyTree(srcDir, destDir, { isRoot = true } = {}) {
-  const entries = fs.readdirSync(srcDir, { withFileTypes: true })
-  for (const entry of entries) {
-    const src = path.join(srcDir, entry.name)
-    const dest = path.join(destDir, entry.name)
-    if (entry.isDirectory()) {
-      if (SKIP_DIRS.has(entry.name)) continue
-      fs.mkdirSync(dest, { recursive: true })
-      copyTree(src, dest, { isRoot: false })
-      continue
-    }
-    if (isRoot && (SKIP_ROOT_FILES.has(entry.name) || /^\.env\./i.test(entry.name))) continue
-    if (entry.isSymbolicLink()) continue
-    fs.mkdirSync(path.dirname(dest), { recursive: true })
-    fs.copyFileSync(src, dest)
-  }
-}
-
 async function runApply() {
   let tmpDir = ''
+  let commit = ''
   try {
     status.log = []
     status.startedAt = Date.now()
@@ -299,12 +284,12 @@ async function runApply() {
     if (info.repoEmpty) throw new Error(info.note || `The GitHub repository ${GITHUB_REPO} has no commits yet.`)
     if (!info.latestCommit) throw new Error('Could not find a commit to install on GitHub.')
 
-    const meta = await fetchWithTimeout(`https://api.github.com/repos/${GITHUB_REPO}`)
-    const branch = meta.data?.default_branch || 'main'
-    const archiveUrl = `https://codeload.github.com/${GITHUB_REPO}/tar.gz/refs/heads/${encodeURIComponent(branch)}`
+    // The exact commit that was just checked, not whatever the branch holds now.
+    commit = info.latestCommit
+    const archiveUrl = `https://codeload.github.com/${GITHUB_REPO}/tar.gz/${commit}`
 
     status.state = 'downloading'
-    logLine(`Downloading ${branch} from ${GITHUB_REPO}…`)
+    logLine(`Downloading ${commit.slice(0, 7)} from ${GITHUB_REPO}…`)
     const { buffer } = await fetchWithTimeout(archiveUrl, { timeout: 120000, as: 'buffer' })
     if (!buffer.length) throw new Error('GitHub returned an empty archive.')
     if (buffer.length > 300 * 1024 * 1024) throw new Error('Update archive is larger than 300 MB; refusing to install.')
@@ -323,17 +308,29 @@ async function runApply() {
     if (!top) throw new Error('The update archive did not contain a project folder.')
     const sourceDir = path.join(extractDir, top.name)
 
+    logLine('Checking the update…')
+    const { name } = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
+    await checkPackage(sourceDir, { name, version: readLocalVersion() })
+
     logLine('Applying files…')
-    copyTree(sourceDir, ROOT)
-
-    status.state = 'installing'
-    logLine('Running npm install…')
     const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-    await runCommand(npmCmd, ['install', '--no-audit', '--no-fund'], { shell: process.platform === 'win32', timeoutMs: 10 * 60 * 1000 })
-
-    status.state = 'building'
-    logLine('Running npm run build…')
-    await runCommand(npmCmd, ['run', 'build'], { shell: process.platform === 'win32', timeoutMs: 10 * 60 * 1000 })
+    await installPackage({
+      source: sourceDir,
+      root: ROOT,
+      log: logLine,
+      prepare: async () => {
+        status.state = 'installing'
+        logLine('Running npm install…')
+        await runCommand(npmCmd, ['install', '--no-audit', '--no-fund'], { shell: process.platform === 'win32', timeoutMs: 10 * 60 * 1000 })
+        status.state = 'building'
+        logLine('Running npm run build…')
+        await runCommand(npmCmd, ['run', 'build'], { shell: process.platform === 'win32', timeoutMs: 10 * 60 * 1000 })
+      },
+      tryStart: async () => {
+        logLine('Starting the new version once to check it…')
+        await tryStartServer(ROOT)
+      },
+    })
 
     writeStateFile({
       appliedCommit: info.latestCommit,
@@ -353,6 +350,8 @@ async function runApply() {
   } catch (err) {
     status.error = err?.message || String(err)
     status.state = 'error'
+    // Do not download the same bad package again on every start.
+    if (err?.badPackage && commit) writeStateFile({ ...readStateFile(), refusedCommit: commit })
     status.finishedAt = Date.now()
     status.busy = false
     if (status.info) status.info = { ...status.info, note: status.error }
@@ -382,7 +381,8 @@ export function startAutoUpdateLoop() {
   const tick = async () => {
     try {
       const info = await checkForUpdate()
-      if (info?.updateAvailable && !info.repoEmpty && !status.busy) {
+      const refused = info?.latestCommit && readStateFile().refusedCommit === info.latestCommit
+      if (info?.updateAvailable && !info.repoEmpty && !status.busy && !refused) {
         applyUpdate()
       }
     } catch {}

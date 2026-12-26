@@ -1,6 +1,66 @@
 {
   "releases": [
     {
+      "version": "2.1.0",
+      "date": "2026-12-26",
+      "title": "MUGEN 2.1",
+      "tagline": "Use MUGEN from your phone and the web, with safer updates and many fixes.",
+      "image": "/whats-new/v2-banner.png",
+      "changes": [
+        {
+          "type": "new",
+          "title": "Use MUGEN from your phone or any browser",
+          "detail": "Turn on Settings, Phone & web and scan the code. You can then read and continue your chats, start work and answer approvals from your phone while your PC does the work. It is off until you turn it on, and messages are locked so only your own devices can read them."
+        },
+        {
+          "type": "new",
+          "title": "MUGEN on the web",
+          "detail": "Chat with MUGEN at mugenai.me in any browser, on a computer or a phone. No account needed."
+        },
+        {
+          "type": "improved",
+          "title": "Safer updates",
+          "detail": "MUGEN now checks each update before installing it, starts it once to be sure it works, and puts the previous version back if anything goes wrong."
+        },
+        {
+          "type": "improved",
+          "title": "Better long chats",
+          "detail": "Each model now uses its own real context limit, and an answer that gets cut off continues by itself."
+        },
+        {
+          "type": "improved",
+          "title": "High and Max thinking really think harder",
+          "detail": "These levels now send the matching setting to every model that supports it."
+        },
+        {
+          "type": "improved",
+          "title": "The agent can see its screenshots",
+          "detail": "With your own model that reads images, the agent now looks at the screenshots it takes."
+        },
+        {
+          "type": "fixed",
+          "title": "Ask mode really asks",
+          "detail": "MUGEN now shows Allow or Deny before it runs a command or an MCP tool on the default model."
+        },
+        {
+          "type": "fixed",
+          "title": "Read-only mode is really read-only",
+          "detail": "Commands, file edits and MCP tools are now blocked in this mode."
+        },
+        {
+          "type": "fixed",
+          "title": "Hindi and short messages",
+          "detail": "Requests in Hindi, Hinglish or just a few words can use all tools again."
+        },
+        {
+          "type": "fixed",
+          "title": "Better privacy",
+          "detail": "Searches no longer show the contents of .env and key files, and other websites can no longer reach MUGEN on your computer."
+        }
+      ],
+      "more": "Installed copies update automatically from GitHub."
+    },
+    {
       "version": "2.0.3",
       "date": "2026-12-24",
       "title": "MUGEN 2.0.3",

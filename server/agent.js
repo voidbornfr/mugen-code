@@ -2,9 +2,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createTools, toOpenAITools } from './tools/index.js'
 import { resolveInWorkspace } from './tools/fs.js'
-import { streamChat, isDeadRoute, noteRouteOutcome } from './provider.js'
+import { streamChat, isDeadRoute, learnModel, noteRouteOutcome } from './provider.js'
+import { contextWindowFor, isTooLongError, noteTooLong } from './model-info.js'
 import { exitRotationEnabled } from './exit-ip.js'
-import { buildSystemPrompt, buildConversationalPrompt, isConversationalTurn, hasWorkspaceIntent, maybeCompact, estimateTokens } from './prompt.js'
+import { buildSystemPrompt, buildConversationalPrompt, isToolFreeTurn, hasWorkspaceIntent, maybeCompact, estimateTokens } from './prompt.js'
 import { getSession, saveSession, repairSession, toModelMessages, newId } from './sessions.js'
 import { truncate } from './util.js'
 import { PROVIDERS } from './config.js'
@@ -22,6 +23,8 @@ import { MODE_IDS, isReadOnlyMode, modePrompt, resolveMode } from './modes.js'
 import { agentPrompt, listAgents, resolveAgent } from './agents.js'
 import { resolveSkills, skillsPrompt } from './skills.js'
 import { isScratchWorkspace } from './paths.js'
+import { createApprovalQueue } from './approval-queue.js'
+import { withScreenshots } from './screenshots.js'
 import { fileURLToPath } from 'node:url'
 import { generateImage } from './image-gen.js'
 import { detectImageRequest } from './image-intent.js'
@@ -30,6 +33,9 @@ import { detectImageRequest } from './image-intent.js'
 const IMAGE_CLI_PATH = fileURLToPath(new URL('./image-cli.js', import.meta.url))
 
 const KEEP_FINISHED_RUNS = 80
+const MAX_CONTINUATIONS = 8
+const CONTINUE_CUT_OFF = 'Your last message was cut off. Continue it from exactly where it stopped. Do not repeat anything and do not comment on the interruption.'
+const ANSWER_AFTER_THINKING = 'Your thinking used up the whole reply. Keep it short this time and give the answer or the next tool call now.'
 const KUBE = 30_000 // max tool result chars sent back to the model
 const THINKING_LEVELS = ['off', 'low', 'medium', 'high', 'max']
 
@@ -157,6 +163,7 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
       listeners: new Set(),
       abortController: new AbortController(),
       approval: null,
+      approvalQueue: createApprovalQueue(),
       backups: new Map(),
       moves: [],
       route: null,
@@ -208,10 +215,11 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
     }
     if (!userText) throw httpError(400, 'Message is empty.')
     if (userText.length > 100_000) throw httpError(400, 'Message is too long (max 100,000 characters).')
-    // Greetings, small talk, and pure non-workspace chat turns are answered
-    // directly with zero tools and zero workspace/CLI scanning — on any turn,
-    // not just the first message of a thread.
-    if (!resume && (isConversationalTurn(userText) || !hasWorkspaceIntent(userText))) {
+    // Greetings, small talk, and standalone knowledge questions are answered
+    // directly with zero tools and zero workspace/CLI scanning. Anything else,
+    // in any language, keeps the tools.
+    const hasHistory = session.messages.some((m) => m.role === 'assistant')
+    if (!resume && isToolFreeTurn(userText, { hasHistory })) {
       cfg.conversational = true
     }
     const problem = preflight(cfg)
@@ -272,7 +280,7 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
         reason: `"${tool.name}" is blocked in ${posture.label} mode. That posture is read-only: inspect, search and reason, then report exactly what you would change. Do not attempt a workaround.`,
       }
     }
-    if (mode === 'readonly' && risk !== 'read') {
+    if (mode === 'readonly' && (risk !== 'read' || tool.needsApproval)) {
       return {
         allowed: false,
         reason: `"${tool.name}" is disabled in Read-only mode. Finish what you can without it and tell the user what you would do with more access.`,
@@ -283,6 +291,10 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
     if (mode === 'ask' && (risk === 'exec' || risk === 'destructive')) {
       return await requestApproval(run, tool, args, risk)
     }
+    // MCP tools act on outside services and carry no risk level of their own.
+    if (mode === 'ask' && tool.needsApproval) {
+      return await requestApproval(run, tool, args, 'exec')
+    }
     if (run.cfg.filePermissions === 'ask_each' && mode !== 'readonly' && risk === 'write') {
       return await requestApproval(run, tool, args, risk)
     }
@@ -290,6 +302,12 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
   }
 
   function requestApproval(run, tool, args, risk = tool.risk) {
+    return run.approvalQueue(() => showApproval(run, tool, args, risk))
+  }
+
+  function showApproval(run, tool, args, risk) {
+    // "Always allow" on an earlier popup covers the requests queued behind it.
+    if (run.alwaysAllow) return { allowed: true }
     return new Promise((resolve) => {
       if (run.abortController.signal.aborted) { resolve({ allowed: false, reason: 'Aborted by the user.' }); return }
       const approvalId = newId('a')
@@ -444,7 +462,7 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
         ? 'Access mode: read-only. Do not modify files or run state-changing commands; inspect and answer.'
         : cfg.approvalMode === 'auto'
           ? 'Access mode: full auto. You may edit files and run commands as needed to finish and verify the work.'
-          : 'Access mode: ask. File edits are expected; commands that need approval may be denied in this non-interactive run, so keep operations safe and report anything you could not run.'
+          : 'Access mode: ask. File edits are expected. Each shell command is shown to the user, who allows or denies it. If one is denied, do not retry it or work around it; continue with what you can and report what was not run.'
     const conversationalHeader = cfg.conversational
       ? buildConversationalPrompt(cfg)
       : ''
@@ -479,6 +497,7 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
       approvalMode: cfg.approvalMode,
       config: cfg,
       signal,
+      onApproval: ({ name, args }) => requestApproval(run, { name }, args, 'exec'),
       routeLabel: laneLabel,
       // Carry the unified catalog id so the UI can show the MUGEN model name
       // even if the user edited the raw CLI model id.
@@ -1053,6 +1072,11 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
     let finalStatus = 'done'
     let stopReason = null
     let anyTools = false
+    // Text of an answer that was cut off and is being continued.
+    let carry = null
+    let continuations = 0
+    let tooLongRetries = 0
+    if (!cfg.conversational && !cfg.instantReply) await learnModel(cfg)
     const maxSteps = Number(cfg.maxSteps) || 80
     const endlessSteps = cfg.endlessSteps !== false
     // Live assistant draft for the chat lane: streamed text/reasoning is saved
@@ -1113,7 +1137,7 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
         try {
           if (!cfg.conversational) {
           const compact = await maybeCompact({
-            session, config: cfg, systemPrompt: baseSystem, streamChat, signal,
+            session, config: { ...cfg, contextWindow: contextWindowFor(cfg) }, systemPrompt: baseSystem, streamChat, signal,
             emit: (ev) => run.emit(ev.type, ev),
           })
           if (compact.compacted) {
@@ -1126,16 +1150,23 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
           // Compaction is best-effort; keep going with the full context.
         }
 
-        const modelMessages = [{ role: 'system', content: baseSystem }, ...toModelMessages(session)]
-        run.emit('context', { tokens: estimateTokens(baseSystem, session.messages), window: Number(cfg.contextWindow) || 128000, messages: session.messages.length, step: steps })
+        const modelMessages = [{ role: 'system', content: baseSystem }, ...withScreenshots(toModelMessages(session), session.meta)]
+        if (carry) {
+          // The unfinished answer is the last message; ask for the rest of it.
+          if (!modelMessages.at(-1).content) modelMessages.pop()
+          modelMessages.push({ role: 'user', content: carry.content ? CONTINUE_CUT_OFF : ANSWER_AFTER_THINKING })
+        }
+        run.emit('context', { tokens: estimateTokens(baseSystem, session.messages), window: contextWindowFor(cfg), messages: session.messages.length, step: steps })
         run.emit('status', { state: 'thinking', step: steps })
 
         const mcpTools = (cfg.instantReply || cfg.conversational) ? new Map() : buildMcpToolsMap(cfg.workspace)
         const latestUser = [...session.messages].reverse().find((m) => m.role === 'user')?.content || ''
         const userStr = String(latestUser)
-        const needsTools = !cfg.conversational && (hasWorkspaceIntent(userStr) || (cfg.instantReply ? false : session.messages.some((m) => m.role === 'tool')))
+        const needsTools = !cfg.conversational
         let baseTools = tools
-        if (cfg.instantReply && !cfg.conversational && needsTools) {
+        // Instant mode trims the tool list by keyword. When the request does not
+        // match the English keywords (Hindi, "continue"), keep every tool.
+        if (cfg.instantReply && needsTools && hasWorkspaceIntent(userStr)) {
           const keep = new Set(['read_file', 'write_file', 'edit_file', 'list_dir', 'run_command'])
           if (/\b(browse|screenshot|open|url|http|web|search)\b/i.test(userStr)) {
             keep.add('browse'); keep.add('fetch_url'); keep.add('web_search')
@@ -1195,6 +1226,12 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
             stopReason = 'aborted'
             break
           }
+          if (isTooLongError(err) && cfg.autoCompact === true && tooLongRetries < 2) {
+            // The next round shortens the chat to the limit we just learned.
+            tooLongRetries++
+            noteTooLong(cfg, err, estimateTokens(baseSystem, session.messages))
+            continue
+          }
           throw err
         }
         if (signal.aborted) {
@@ -1207,10 +1244,25 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
         }
         if (res.route) run.route = res.route
 
-        const content = typeof res.content === 'string' ? res.content : ''
-        const reasoning = typeof res.reasoning === 'string' ? res.reasoning : ''
+        const newText = typeof res.content === 'string' ? res.content : ''
+        const newReasoning = typeof res.reasoning === 'string' ? res.reasoning : ''
+        const content = (carry?.content || '') + newText
+        const reasoning = (carry?.reasoning || '') + newReasoning
         // Conversational turns never execute tools, even if the model tries.
         const rawCalls = cfg.conversational ? [] : (Array.isArray(res.toolCalls) ? res.toolCalls : [])
+
+        if (res.cutOff && !rawCalls.length && (newText.trim() || newReasoning.trim())) {
+          if (continuations < MAX_CONTINUATIONS) {
+            continuations++
+            carry = { content, reasoning }
+            Object.assign(ensureStreamDraft(), { content, reasoning })
+            saveStreamDraft(true)
+            continue
+          }
+          stopReason = 'length'
+          run.emit('notice', { message: 'This answer is still cut off after several automatic continuations. Send "continue" to get the rest.' })
+        }
+        carry = null
 
         if (rawCalls.length) {
           anyTools = true
@@ -1254,6 +1306,8 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
               args = {}
             }
             const tool = turnTools.get(name)
+            // Only the last call of a cut-off reply can be incomplete.
+            const callCutOff = Boolean(res.cutOff) && tc === toolCalls.at(-1) && (parseError || !Object.keys(args).length)
             run.emit('tool_start', { id: tc.id, name, args: parseError ? { _raw: truncate(rawArgs, 600) } : compactArgs(args), step: steps })
             let started = Date.now()
             let output = ''
@@ -1262,6 +1316,9 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
 
             if (signal.aborted) {
               output = 'Aborted before the tool ran.'
+              ok = false
+            } else if (callCutOff) {
+              output = `Error: your reply was cut off before the arguments for ${name} were complete, so it did not run. Do the work in smaller steps, for example write a large file in several smaller parts.`
               ok = false
             } else if (parseError) {
               output = `Error: could not parse the arguments for ${name}: ${parseError.message}. Raw arguments: ${truncate(rawArgs, 500)}. Call the tool again with valid JSON.`
@@ -1538,6 +1595,7 @@ export function createAgentRuntime({ getConfig, setApprovalMode, browserManager 
     if (!run || !run.approval || run.approval.id !== approvalId) return false
     if (approved && always) {
       run.cfg.approvalMode = 'auto'
+      run.alwaysAllow = true
       try { setApprovalMode?.('auto') } catch {}
       run.emit('mode_changed', { approvalMode: 'auto' })
     }

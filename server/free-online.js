@@ -12,6 +12,8 @@
  * no caps of its own and retries/falls back automatically.
  */
 
+import { describeModel, noteModelInfo } from './model-info.js'
+
 export const FREE_ONLINE_PROVIDER = 'mugen-free'
 export const FREE_ONLINE_BASE = 'https://api.kilo.ai/api/gateway'
 export const FREE_ONLINE_DEFAULT_MODEL = 'kilo-auto/free'
@@ -97,6 +99,10 @@ export const CURATED_FREE_MODELS = [
   // so it is gone rather than parked: a listed id must be able to answer.
 ]
 
+for (const m of CURATED_FREE_MODELS) {
+  noteModelInfo({ provider: FREE_ONLINE_PROVIDER, model: m.id }, { contextLength: m.ctx })
+}
+
 /** Ids that only answer a request carrying a `tools` array. */
 export const FREE_TOOL_CALL_ONLY = new Set(
   CURATED_FREE_MODELS.filter((m) => m.toolCallOnly).map((m) => m.id),
@@ -157,6 +163,9 @@ export async function fetchFreeModels({ refresh = false, timeoutMs = 7000 } = {}
       const data = Array.isArray(json?.data) ? json.data : []
       if (data.length) {
         online = true
+        for (const m of data) {
+          if (typeof m?.id === 'string') noteModelInfo({ provider: FREE_ONLINE_PROVIDER, model: m.id }, describeModel(m))
+        }
         const liveById = new Map(data.map((m) => [m.id, m]))
         const merged = curated.map((c) => {
           const live = liveById.get(c.id)

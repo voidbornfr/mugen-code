@@ -116,7 +116,7 @@ export function isConversationalTurn(text) {
   const norm = raw
     .toLowerCase()
     .replace(/[\u2018\u2019]/g, "'")
-    .replace(/[^\p{L}\p{N}'\s]+/gu, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}'\s]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim()
   if (!norm) return false
@@ -154,6 +154,28 @@ export function hasWorkspaceIntent(text) {
   if (!raw) return false
   if (isConversationalTurn(raw)) return false
   return WORKSPACE_INTENT_RE.test(raw)
+}
+
+// "ok" / "haan" / "theek hai" after an assistant message is a go-ahead for the
+// work just discussed, not small talk.
+const GO_AHEAD_RE = /^(?:ok|okay|k|sure|alright|all right|sounds good|no problem|np|fine|good|perfect|haan|ha|hn|acha|theek hai|ok cool)$/
+
+// Self-contained English knowledge questions that need no tools.
+const KNOWLEDGE_RE = /^(?:what(?:'s| is| are| was| were| does)|who(?:'s| is| was)|when (?:was|did)|why (?:do|does|is|are)|how (?:do|does)|explain|define|difference between|tell me about)\b/
+// Words that point at the work in progress or at live information.
+const NEEDS_CONTEXT_RE = /\b(?:it|its|this|that|these|those|here|there|my|mine|our|ours|your|we|us|i|again|above|previous|same|latest|today|current|currently|now|news|price|weather)\b/
+
+/**
+ * True only when a turn clearly needs no tools: a greeting, thanks, or a
+ * standalone knowledge question. Everything else, in any language, keeps the
+ * tools, because a missed request is far worse than an unused tool list.
+ */
+export function isToolFreeTurn(text, { hasHistory = false } = {}) {
+  const raw = String(text || '').trim()
+  const norm = raw.toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/[.!?,\s]+/g, ' ').trim()
+  if (isConversationalTurn(raw)) return !(hasHistory && GO_AHEAD_RE.test(norm))
+  if (/[^\x20-\x7e]/.test(norm) || norm.length > 160) return false
+  return KNOWLEDGE_RE.test(norm) && !NEEDS_CONTEXT_RE.test(norm) && !hasWorkspaceIntent(raw)
 }
 
 export function buildConversationalPrompt(config = {}) {

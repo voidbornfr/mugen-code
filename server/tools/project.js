@@ -324,7 +324,7 @@ export const projectTools = [
     async execute(args, ctx) {
       const action = args.action || 'status'
       if (READ_ACTIONS.has(action)) {
-        const res = await gitInfo(ctx.workspace, { action, maxLines: args.max_lines, staged: Boolean(args.staged), ref: args.ref, path: args.path })
+        const res = await gitInfo(ctx.workspace, { action, maxLines: args.max_lines, staged: Boolean(args.staged), ref: args.ref, path: args.path, hideSecrets: true })
         if (action === 'status' && res.isRepo && (res.data?.staged?.length || res.data?.unstaged?.length)) invalidateIndex?.(ctx.workspace)
         return { output: res.output, meta: { git: res.data || null, isRepo: res.isRepo, action } }
       }

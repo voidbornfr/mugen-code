@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.1.0 (2026-12-26)
+
+### New
+- **Use MUGEN from your phone or any browser**: Turn on Settings, Phone & web and scan the code. You can then read and continue your chats, start work and answer approvals from your phone while your PC does the work. It is off until you turn it on, and messages are locked so only your own devices can read them.
+- **MUGEN on the web**: Chat with MUGEN at mugenai.me in any browser, on a computer or a phone. No account needed.
+
+### Improved
+- **Safer updates**: MUGEN now checks each update before installing it, starts it once to be sure it works, and puts the previous version back if anything goes wrong.
+- **Better long chats**: Each model now uses its own real context limit, and an answer that gets cut off continues by itself.
+- **High and Max thinking really think harder**: These levels now send the matching setting to every model that supports it.
+- **The agent can see its screenshots**: With your own model that reads images, the agent now looks at the screenshots it takes.
+
+### Fixed
+- **Ask mode really asks**: MUGEN now shows Allow or Deny before it runs a command or an MCP tool on the default model.
+- **Read-only mode is really read-only**: Commands, file edits and MCP tools are now blocked in this mode.
+- **Hindi and short messages**: Requests in Hindi, Hinglish or just a few words can use all tools again.
+- **Better privacy**: Searches no longer show the contents of .env and key files, and other websites can no longer reach MUGEN on your computer.
+
 ## v2.0.2 (2026-12-22)
 
 ### New

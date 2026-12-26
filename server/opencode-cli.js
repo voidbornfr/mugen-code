@@ -25,6 +25,9 @@ import { spawn, execFile, execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { childEnv, killTree } from './tools/shell.js'
 import { isSensitiveRead, relPath } from './tools/fs.js'
+import { applyCliThinking } from './cli-thinking.js'
+import { applyCliSecrets } from './cli-secrets.js'
+import { applyCliReadOnly } from './cli-readonly.js'
 import { newId } from './sessions.js'
 import { truncate } from './util.js'
 import { applyOpenCodeRelayEnv, normalizeRelayUrls } from './cloudflare-relay.js'
@@ -32,6 +35,7 @@ import { identityConfigOverlay, showIdentity, rotateIdentity } from './virtual-i
 import { recordBlock, checkBlock } from './egress-monitor.js'
 import { echoIp, exitIpStatus, exitRotationEnabled, rotateExitIp } from './exit-ip.js'
 import { prepareCliExit, gateProxyEnv } from './exit-gate.js'
+import { startCliApprovals } from './cli-approval.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 export const OPENCODE_CLI_PROVIDER = 'opencode-cli'
@@ -475,7 +479,24 @@ function sleepAbortable(ms, signal) {
   })
 }
 
-export async function runOpenCodeTurn({
+export async function runOpenCodeTurn(options) {
+  if (options.approvalMode === 'auto' || options.approvalMode === 'readonly') return runCliTurn(options)
+  const denyAll = async () => ({ allowed: false, reason: 'This run has no way to ask for approval.' })
+  let approvals
+  try {
+    approvals = await startCliApprovals({ ask: options.onApproval || denyAll })
+  } catch (err) {
+    return { ok: false, error: `Could not start the approval popup for Ask mode: ${err?.message || err}` }
+  }
+  try {
+    return await runCliTurn({ ...options, approvals })
+  } finally {
+    await approvals.close()
+  }
+}
+
+async function runCliTurn({
+  approvals,
   workspace,
   model,
   prompt,
@@ -502,9 +523,8 @@ export async function runOpenCodeTurn({
   const approvalArgs = []
   if (approvalMode === 'readonly') approvalArgs.push('--agent', 'plan')
   else if (approvalMode === 'auto') approvalArgs.push('--auto')
-  // In Ask mode the CLI's non-interactive default denies anything that needs
-  // interactive approval; MUGEN never silently auto-approves a local agent's
-  // shell commands behind the user's back.
+  // In Ask mode every shell command and MCP call goes through MUGEN's approval
+  // popup (see cli-approval.js); nothing is auto-approved behind the user's back.
 
   // A .js/.mjs override (fixtures, thin wrappers) runs under this Node binary;
   // production resolves the bundled opencode.exe or one on PATH.
@@ -552,7 +572,9 @@ export async function runOpenCodeTurn({
   // Inject the virtual device identity into the CLI config so each run
   // presents a fresh local identity (never touches system identifiers).
   const identityConfig = identityConfigOverlay(cfg)
-  const baseEnv = applyOpenCodeRelayEnv(childEnv(), identityConfig)
+  const relayEnv = applyOpenCodeRelayEnv(childEnv(), identityConfig)
+  const askEnv = approvals ? approvals.applyTo(relayEnv) : approvalMode === 'readonly' ? applyCliReadOnly(relayEnv) : relayEnv
+  const baseEnv = applyCliThinking(applyCliSecrets(askEnv), { level: cfg.instantReply ? 'off' : cfg.thinkingLevel, modelId })
   if (rotationOn && prepared.gateUrl) Object.assign(baseEnv, gateProxyEnv(prepared.gateUrl))
   // Also surface the device id as a plain env var for any tooling that reads it.
   const idState = loadIdentityState()

@@ -10,6 +10,7 @@ import fsp from 'node:fs/promises'
 import fs from 'node:fs'
 import { truncate } from './util.js'
 import { childEnv } from './tools/shell.js'
+import { isSensitiveRead } from './tools/fs.js'
 
 const GIT_MAX_BUFFER = 2 * 1024 * 1024
 const GIT_TIMEOUT_MS = 20_000
@@ -55,8 +56,22 @@ function statusEntries(porcelain) {
   return { staged, unstaged, untracked, conflicted }
 }
 
+/** Replace the diff body of secret files (.env, keys) with a short note. */
+function hideSecretDiffs(diff) {
+  return String(diff).split(/^(?=diff --(?:git|cc|combined) )/m).map((section) => {
+    const [header] = section.split('\n', 1)
+    if (!header.startsWith('diff --')) return section
+    // Names come from every header line, so renames and quoted paths count too.
+    const names = section.split(/^@@/m, 1)[0].split('\n')
+      .flatMap((line) => line.split(/\s+/))
+      .map((word) => word.replace(/^"|"$/g, ''))
+    if (!names.some((name) => name && isSensitiveRead(name))) return section
+    return `${header}\n(secret file changed; contents hidden)\n`
+  }).join('')
+}
+
 /** Read-only Git information: init check, status, branch, diff, log, remotes. */
-export async function gitInfo(workspace, { action = 'status', maxLines = 160, staged = false, ref, path: filePath } = {}) {
+export async function gitInfo(workspace, { action = 'status', maxLines = 160, staged = false, ref, path: filePath, hideSecrets = false } = {}) {
   const inside = await runGit(workspace, ['rev-parse', '--is-inside-work-tree'])
   if (!inside.ok) {
     return { isRepo: false, action, output: inside.error?.message || 'Not a Git repository.', data: null }
@@ -98,12 +113,13 @@ export async function gitInfo(workspace, { action = 'status', maxLines = 160, st
   }
   if (action === 'diff') {
     const args = ['diff', '--no-color', '--no-ext-diff']
+    if (hideSecrets) args.push('--src-prefix=a/', '--dst-prefix=b/')
     if (staged) args.push('--staged')
     if (ref) args.push(String(ref))
     if (filePath) args.push('--', String(filePath))
     const res = await runGit(workspace, args)
     if (!res.ok) return { isRepo: true, action, output: res.error.message, data: null }
-    const out = res.out.trim()
+    const out = (hideSecrets ? hideSecretDiffs(res.out) : res.out).trim()
     return { isRepo: true, action, output: out ? truncate(out, 30000) : 'No differences.', data: { staged, ref: ref || null, empty: !out } }
   }
   if (action === 'log') {

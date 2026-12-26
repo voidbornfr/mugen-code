@@ -4,6 +4,8 @@ import {
   mugenFallbackCandidates, mugenFreeRouteOrder, mugenLaneLabel, mugenRouteLabel, resolveMugenEntry,
 } from './mugen-models.js'
 import { sleep, truncate } from './util.js'
+import { hasScreenshots, withoutScreenshots } from './screenshots.js'
+import { describeModel, effortsFor, getModelInfo, isTooLongError, noteModelInfo, takesImages } from './model-info.js'
 import {
   chatFetch, configureExitIp, currentSessionKey, probeDisposableSession, rotateExitIp,
 } from './exit-ip.js'
@@ -397,6 +399,9 @@ function exitIpNote(rot) {
   return ` Request identity refreshed on ${rot.route}.`
 }
 
+// How many of a model's thinking settings its provider has refused.
+const refusedHints = new Map()
+
 async function streamChatOnce({
   config,
   messages,
@@ -435,25 +440,29 @@ async function streamChatOnce({
 
   const effectiveThinking = config.instantReply ? 'off' : (config.thinkingLevel || 'medium')
   const supportsReasoningParam = ['mugen-free', 'openrouter', 'openai', 'groq', 'cerebras', 'xai'].includes(config.provider)
-  let sentReasoningHint = false
+  const isGateway = config.provider === 'mugen-free' || config.provider === 'openrouter'
+  // Settings to try in order; a refused one is dropped for the next, and the
+  // last resort is to send none.
+  let hints = []
   if (supportsReasoningParam) {
     if (effectiveThinking === 'off') {
-      if (config.provider === 'mugen-free' || config.provider === 'openrouter') {
-        body.reasoning = { effort: 'none', exclude: true }
-      } else {
-        body.reasoning_effort = 'low'
-      }
-      sentReasoningHint = true
+      hints = [isGateway ? { reasoning: { effort: 'none', exclude: true } } : { reasoning_effort: 'low' }]
     } else if (effectiveThinking === 'low') {
-      body.reasoning_effort = 'low'
-      sentReasoningHint = true
+      hints = [{ reasoning_effort: 'low' }]
+    } else {
+      hints = effortsFor(effectiveThinking, { ...config, model: body.model })
+        .map((effort) => (isGateway ? { reasoning: { effort } } : { reasoning_effort: effort }))
     }
   }
+  const hintKey = `${config.provider}|${baseUrl}|${body.model}|${effectiveThinking}`
+  let hintAt = Math.min(refusedHints.get(hintKey) || 0, hints.length)
+  const deepThinking = hints.length > 0 && (effectiveThinking === 'high' || effectiveThinking === 'max')
 
   // Idle watchdog: abort with HTTP 408 (retryable) if the provider stalls on
   // first token or stops sending chunks, so fallback routes engage promptly.
-  const firstChunkMs = config.instantReply ? 12_000 : 25_000
-  const streamIdleMs = config.instantReply ? 25_000 : 45_000
+  // Deep thinking can stay silent for much longer before the first word.
+  const firstChunkMs = config.instantReply ? 12_000 : deepThinking ? 120_000 : 25_000
+  const streamIdleMs = config.instantReply ? 25_000 : deepThinking ? 120_000 : 45_000
   const controller = new AbortController()
   let idleTimer = null
   let timedOutReason = ''
@@ -475,15 +484,35 @@ async function streamChatOnce({
 
   const postChat = (payload) => chatFetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payload), signal: controller.signal })
 
+  // Tool screenshots only go to models known to read images.
+  const route = { ...config, model: body.model }
+  let pictures = hasScreenshots(messages)
+  if (pictures && !takesImages(route)) {
+    pictures = false
+    body.messages = withoutScreenshots(messages)
+  }
+  let picturesRefused = false
+
   let res
+  let errorText = null
   try {
-    res = await postChat(body)
-    if (res.status === 400 && sentReasoningHint) {
-      delete body.reasoning
-      delete body.reasoning_effort
+    while (true) {
+      errorText = null
+      res = await postChat({ ...body, ...hints[hintAt] })
+      if (![400, 404, 415, 422].includes(res.status)) break
+      errorText = await res.text().catch(() => '')
+      if (isTooLongError({ status: 400, message: errorText })) break
+      const hintsLeft = res.status === 400 && hintAt < hints.length
+      if (pictures && (!hintsLeft || /image|vision|multimodal|modalit/i.test(errorText))) {
+        pictures = false
+        picturesRefused = true
+        body.messages = withoutScreenshots(messages)
+      } else if (hintsLeft) hintAt++
+      else break
       armIdle(firstChunkMs, 'first-token timeout')
-      res = await postChat(body)
     }
+    if (res.ok && hintAt > 0) refusedHints.set(hintKey, hintAt)
+    if (res.ok && picturesRefused) noteModelInfo(route, { images: false })
   } catch (err) {
     if (idleTimer) clearTimeout(idleTimer)
     if (signal?.aborted) throw new Error('Aborted')
@@ -501,7 +530,7 @@ async function streamChatOnce({
   if (!res.ok) {
     if (idleTimer) clearTimeout(idleTimer)
     if (signal) signal.removeEventListener('abort', onAbort)
-    const text = await res.text().catch(() => '')
+    const text = errorText ?? await res.text().catch(() => '')
     const err = new Error(httpError(res.status, text, { ...config, model: modelOverride || config.model }))
     err.status = res.status
     err.retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'))
@@ -522,12 +551,14 @@ async function streamChatOnce({
     const decoder = new TextDecoder()
     let buffer = ''
     const state = { content: '', reasoning: '', toolCalls: new Map(), finishReason: null, usage: null }
+    let sawDone = false
 
     const handleLine = (rawLine) => {
       const line = rawLine.trim()
       if (!line || line.startsWith(':')) return
       if (line.startsWith('event:') || line.startsWith('id:') || line.startsWith('retry:')) return
       const data = line.startsWith('data:') ? line.slice(5).trim() : line
+      if (data === '[DONE]') sawDone = true
       if (!data || data === '[DONE]') return
       let json
       try { json = JSON.parse(data) } catch { return }
@@ -562,6 +593,7 @@ async function streamChatOnce({
       reasoning: state.reasoning,
       toolCalls,
       finishReason: state.finishReason,
+      cutOff: cutOffReason(state, sawDone, config),
       usage: state.usage,
     }
   } catch (err) {
@@ -619,7 +651,24 @@ function consumeCompletion(json, onDelta) {
   const state = { content: '', reasoning: '', toolCalls: new Map(), finishReason: null, usage: json.usage || null }
   consumeChunk(json, state, onDelta)
   const toolCalls = [...state.toolCalls.values()].filter((tc) => tc.function.name)
-  return { content: state.content, reasoning: state.reasoning, toolCalls, finishReason: state.finishReason, usage: state.usage }
+  return {
+    content: state.content, reasoning: state.reasoning, toolCalls,
+    finishReason: state.finishReason, cutOff: LENGTH_STOP.test(state.finishReason) ? 'length' : null, usage: state.usage,
+  }
+}
+
+const LENGTH_STOP = /^(?:length|max_tokens)$/i
+// Some local servers never mark the end of a reply. A missing marker only
+// means a dropped connection on servers that normally send one.
+const marksEnd = new Set()
+
+/** Why a streamed reply is incomplete: 'length', 'dropped' or null. */
+function cutOffReason(state, sawDone, config) {
+  if (LENGTH_STOP.test(state.finishReason)) return 'length'
+  const server = `${config.provider}|${normalizeBaseUrl(config.baseUrl)}`
+  if (state.finishReason || sawDone) { marksEnd.add(server); return null }
+  const local = config.provider === 'custom' || config.provider === 'ollama'
+  return !local || marksEnd.has(server) ? 'dropped' : null
 }
 
 function normalizeBaseUrl(url) {
@@ -709,6 +758,10 @@ export async function fetchModels(config) {
   }
   const json = await res.json()
   const data = Array.isArray(json.data) ? json.data : Array.isArray(json.models) ? json.models : []
+  for (const m of data) {
+    const id = m?.id || m?.name
+    if (id) noteModelInfo({ provider: config.provider, baseUrl, model: id }, describeModel(m))
+  }
   let models = data
     .map((m) => ({
       id: m.id || m.name,
@@ -720,6 +773,26 @@ export async function fetchModels(config) {
   // Put free models first (OpenRouter :free, zero-priced models) and sort by id.
   models.sort((a, b) => Number(b.free) - Number(a.free) || a.id.localeCompare(b.id))
   return models
+}
+
+const learning = new Map()
+
+/**
+ * Look up a model's limits before its first use. Best effort: a provider that
+ * is slow or lists nothing must not hold up the answer.
+ */
+export async function learnModel(config, waitMs = 2500) {
+  if (config.provider === 'demo' || config.provider === 'opencode-cli') return
+  const info = getModelInfo(config)
+  if (info.contextLength && info.images !== undefined) return
+  const key = `${config.provider}|${config.baseUrl}|${config.model}`
+  if (!learning.has(key)) {
+    const load = config.provider === FREE_ONLINE_PROVIDER ? fetchFreeModels() : fetchModels(config)
+    learning.set(key, Promise.resolve(load).catch(() => {}))
+  }
+  let timer
+  await Promise.race([learning.get(key), new Promise((resolve) => { timer = setTimeout(resolve, waitMs) })])
+  clearTimeout(timer)
 }
 
 function isFreeModel(m) {

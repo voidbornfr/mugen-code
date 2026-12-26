@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { createTwoFilesPatch } from 'diff'
+import { isSecretFile } from '../secret-files.js'
 import { truncate, looksBinary, formatBytes } from '../util.js'
 
 export const SKIP_DIRS = new Set([
@@ -45,14 +46,7 @@ export function relPath(workspace, abs) {
   return path.relative(workspace, abs).split(path.sep).join('/') || '.'
 }
 
-export function isSensitiveRead(p) {
-  const base = path.basename(p).toLowerCase()
-  if (base === '.env' || (base.startsWith('.env.') && !/\.(example|sample|template)$/.test(base))) return true
-  if (/^(id_rsa|id_dsa|id_ecdsa|id_ed25519)$/.test(base)) return true
-  if (/\.(pem|key|pfx|p12)$/.test(base)) return true
-  if (base === 'credentials.json' || base === '.npmrc' || base === '.netrc') return true
-  return false
-}
+export const isSensitiveRead = isSecretFile
 
 export function diffOf(rel, before, after) {
   const patch = createTwoFilesPatch(rel, rel, before ?? '', after ?? '', '', '', { context: 3 })
@@ -286,6 +280,7 @@ export const fsTools = [
       const max = Math.min(200, Math.max(1, Number(args.max_results) || 80))
       const matches = []
       let filesScanned = 0
+      let secretsSkipped = 0
       let truncated = false
 
       async function walk(dir) {
@@ -300,6 +295,8 @@ export const fsTools = [
           } else if (e.isFile()) {
             if (includeRe && !includeRe.test(e.name)) continue
             const full = path.join(dir, e.name)
+            // Same rule as read_file: secret values must not leak through search.
+            if (isSensitiveRead(full)) { secretsSkipped++; continue }
             let stat
             try { stat = await fsp.stat(full) } catch { continue }
             if (stat.size > MAX_SEARCH_FILE_BYTES) continue
@@ -320,9 +317,12 @@ export const fsTools = [
         }
       }
       await walk(root)
-      if (!matches.length) return { output: `No matches for /${args.pattern}/ in ${filesScanned} files.` }
+      const skipNote = secretsSkipped
+        ? `\n(${secretsSkipped} secret file${secretsSkipped === 1 ? '' : 's'} such as .env or keys skipped.)`
+        : ''
+      if (!matches.length) return { output: `No matches for /${args.pattern}/ in ${filesScanned} files.${skipNote}` }
       return {
-        output: `${matches.length}${truncated ? '+' : ''} match${matches.length === 1 ? '' : 'es'} in ${filesScanned} files:\n${matches.join('\n')}${truncated ? '\n… more matches exist; narrow the search or raise max_results.' : ''}`,
+        output: `${matches.length}${truncated ? '+' : ''} match${matches.length === 1 ? '' : 'es'} in ${filesScanned} files:\n${matches.join('\n')}${truncated ? '\n… more matches exist; narrow the search or raise max_results.' : ''}${skipNote}`,
       }
     },
   },
